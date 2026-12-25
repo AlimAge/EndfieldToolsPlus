@@ -20,3 +20,4 @@ Unofficial browser extension for EndfieldTools. Adds extra functionality and som
 ### Icons
 - **Merge nearby icons** now has an adjustable strength, which can help performance on busy maps.
 - The hover card is larger and shows the top comment under the screenshot..
+- **Enhanced fast preview** screenshots shown when hovering over an icon are now 50% larger and display the user's comment underneath.
