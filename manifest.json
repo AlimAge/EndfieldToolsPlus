@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "EndfieldToolsPlus",
+  "version": "2.7.3",
+  "description": "Extra tools for endfieldtools.dev maps: multi-select, floor slider, camera memory.",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://endfieldtools.dev/*",
+        "https://www.endfieldtools.dev/*"
+      ],
+      "js": [
+        "hook.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://endfieldtools.dev/*",
+        "https://www.endfieldtools.dev/*"
+      ],
+      "js": [
+        "early.js"
+      ],
+      "css": [
+        "content.css"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://endfieldtools.dev/*",
+        "https://www.endfieldtools.dev/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

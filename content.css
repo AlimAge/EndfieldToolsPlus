@@ -1,0 +1,377 @@
+/* Highlight of selected markers (the circle inside the marker button) */
+[data-efms-selected] > button > div:first-child {
+  outline: 3px solid #22d3ee;
+  outline-offset: 2px;
+  box-shadow: 0 0 14px 4px rgba(34, 211, 238, 0.85);
+}
+
+.efms-menu {
+  position: fixed;
+  z-index: 2147483647;
+  min-width: 220px;
+  padding: 6px;
+  background: #18181b;
+  border: 1px solid #3f3f46;
+  border-radius: 10px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
+  font: 14px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: #fafafa;
+  user-select: none;
+}
+
+.efms-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.efms-item:hover:not(:disabled) {
+  background: #27272a;
+}
+
+.efms-item:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.efms-item b {
+  min-width: 22px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #ffe066;
+  color: #18181b;
+  font-size: 12px;
+  text-align: center;
+}
+
+.efms-sep {
+  height: 1px;
+  margin: 5px 2px;
+  background: #3f3f46;
+}
+
+.efms-note {
+  padding: 6px 10px 4px;
+  font-size: 12px;
+  color: #a1a1aa;
+}
+
+/* Filter panel is being collapsed again after a reload (see early.js) */
+html.efms-dock-hold #map-v2-dock {
+  visibility: hidden !important;
+}
+
+/* Markers folded into a merged cluster (see "Merge nearby markers") */
+[data-efms-merged] {
+  display: none !important;
+}
+
+/* Details panel hidden by the side-panel toggle */
+[data-efms-hide] {
+  display: none !important;
+}
+
+/* With the panel hidden, keep the site's control column at the right edge
+   (the site shifts it left to make room for the panel). */
+html.efms-nopanel #map-v2-controls {
+  right: 12px !important;
+}
+
+/* Side-panel toggle: lives in the site's control column and uses its button
+   classes; only the "on" state and the fallback position are styled here. */
+.efms-toggle[aria-pressed="true"] {
+  background-color: #fdfd1f !important;
+  border-color: #fdfd1f !important;
+  color: #0a0a0a !important;
+}
+
+.efms-toggle[aria-pressed="true"]:hover {
+  background-color: #e6e600 !important;
+}
+
+.efms-toggle .efms-slash {
+  display: block;
+}
+
+.efms-toggle[aria-pressed="true"] .efms-slash {
+  display: none;
+}
+
+.efms-toggle.efms-floating {
+  position: fixed;
+  right: 12px;
+  top: 50%;
+  z-index: 100;
+}
+
+.efms-hud {
+  position: fixed;
+  top: 76px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2147483647;
+  padding: 8px 12px;
+  background: rgba(24, 24, 27, 0.92);
+  border: 1px solid #22d3ee;
+  border-radius: 8px;
+  color: #fafafa;
+  font: 13px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
+  pointer-events: none;
+}
+
+/* Second button in the control column: merge level badge */
+.efms-level {
+  position: absolute;
+  right: 7px;
+  bottom: 6px;
+  font: 700 10px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
+  pointer-events: none;
+}
+
+.efms-toggle.efms-merge.efms-floating {
+  top: calc(50% + 56px);
+}
+
+/* Third button in the control column: smooth zoom (fallback position only) */
+.efms-toggle.efms-smooth-btn.efms-floating {
+  top: calc(50% + 112px);
+}
+
+/* Hover card of a map icon: screenshot 50% bigger (256 -> 384 px wide, 144 -> 216 px high)
+   and the top comment under it. Position offsets (--efms-dx / --efms-dy) come from content.js. */
+#map-v2-poi-hover-preview.efms-tip {
+  width: 384px !important;
+  translate: var(--efms-dx, 0px) var(--efms-dy, 0px);
+}
+
+#map-v2-poi-hover-preview.efms-tip > div:first-child {
+  height: 216px !important;
+}
+
+.efms-tip-comment {
+  padding: 8px 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  color: #e4e4e7;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.efms-tip-comment > span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 5;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+/* Ctrl+drag selection rectangle */
+.efms-area {
+  position: fixed;
+  z-index: 2147483646;
+  border: 1px solid #22d3ee;
+  background: rgba(34, 211, 238, 0.15);
+  pointer-events: none;
+}
+
+/* ---- Floor slider (hidden until the cursor comes near the top of the map) ---- */
+html.efms-floor-hold #map-v2-floor-panel {
+  visibility: hidden !important;
+  transition: none !important;
+  animation: none !important;
+}
+
+html.efms-fx [data-efms-fade] {
+  transition: opacity 0.154s ease;
+}
+
+html.efms-dim [data-efms-fade] {
+  opacity: 0.22 !important;
+  transition: none !important;
+}
+
+html.efms-bar-open .efms-hud {
+  top: 138px;
+}
+
+.efms-floorbar {
+  --p: 0;
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  box-sizing: border-box;
+  height: 62px;
+  padding: 0 18px 0 16px;
+  transform: translate(-50%, -10px);
+  opacity: 0;
+  pointer-events: none;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 16px;
+  background: linear-gradient(to bottom, #1b1c12, #121309);
+  box-shadow: 0 18px 44px -12px rgba(0, 0, 0, 0.9);
+  color: #fff;
+  font-family: inherit;
+  user-select: none;
+  transition: opacity 0.22s ease, transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.efms-floorbar.efms-open {
+  opacity: 1;
+  transform: translate(-50%, 0);
+  pointer-events: auto;
+}
+
+.efms-fb-info {
+  flex: 0 0 118px;
+  min-width: 0;
+  line-height: 1.15;
+}
+
+.efms-fb-info b {
+  display: block;
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.efms-fb-info small {
+  display: block;
+  overflow: hidden;
+  margin-top: 2px;
+  font-size: 11px;
+  color: #a1a1aa;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.efms-fb-lane {
+  position: relative;
+  flex: 1;
+  height: 100%;
+  margin: 0 16px;
+  cursor: pointer;
+  outline: none;
+  touch-action: none;
+}
+
+.efms-fb-rail {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 20px;
+  height: 4px;
+  border-radius: 999px;
+  background: #27281d;
+}
+
+.efms-fb-fill {
+  width: calc(var(--p) * 100%);
+  height: 100%;
+  border-radius: 999px;
+  background: rgba(253, 253, 31, 0.55);
+  transition: width 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.efms-fb-ticks {
+  position: absolute;
+  inset: 0;
+}
+
+.efms-fb-tick {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  width: 28px;
+  margin: 0 0 0 -14px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #a1a1aa;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  pointer-events: none;
+}
+
+.efms-fb-tick i {
+  position: absolute;
+  left: 50%;
+  top: 18px;
+  width: 8px;
+  height: 8px;
+  margin-left: -4px;
+  border-radius: 50%;
+  background: #3a3b2b;
+  transition: background-color 0.2s;
+}
+
+.efms-fb-tick span {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 38px;
+  font-variant-numeric: tabular-nums;
+  transition: color 0.2s;
+}
+
+.efms-fb-tick:hover span,
+.efms-fb-tick.efms-on span {
+  color: #fff;
+}
+
+.efms-fb-tick.efms-on span {
+  color: #fdfd1f;
+}
+
+.efms-fb-thumb {
+  position: absolute;
+  top: 9px;
+  left: calc(var(--p) * 100%);
+  min-width: 36px;
+  height: 28px;
+  padding: 0 6px;
+  box-sizing: border-box;
+  transform: translateX(-50%);
+  border: 1px solid #fdfd1f;
+  border-radius: 9px;
+  background: #fdfd1f;
+  box-shadow: 0 0 0 4px rgba(253, 253, 31, 0.14), 0 6px 14px -4px rgba(0, 0, 0, 0.8);
+  color: #0a0a0a;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 26px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  transition: left 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.efms-floorbar.efms-dragging .efms-fb-thumb,
+.efms-floorbar.efms-dragging .efms-fb-fill {
+  transition: none;
+}
+
+.efms-fb-lane:focus-visible .efms-fb-thumb {
+  box-shadow: 0 0 0 4px rgba(253, 253, 31, 0.4);
+}
+
+/* The site's own floor pill ("Floor N / Back to surface") is moved to the right of the slider */
+[data-efms-pill] {
+  translate: var(--efms-pill-x, 0px) var(--efms-pill-y, 0px) !important;
+  transition: translate 0.25s cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
