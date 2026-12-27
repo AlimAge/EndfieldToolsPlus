@@ -4,10 +4,9 @@
   window.__efMultiSelectLoaded = true;
 
   const LOG = '[EndfieldToolsPlus]';
-  const SEL_ATTR = 'data-efms-selected';
 
-  /** keys of selected markers: "left|top|label" (stable map coordinates) */
-  const selected = new Set();
+  /** selected markers: key "x|y|label" (map coordinates, stable while zooming) -> { x, y, l } */
+  const selected = new Map();
   let swallowLeft = false;
   let swallowTimer = 0;
   let toastTimer = 0;
@@ -19,114 +18,228 @@
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   /* ------------------------------------------------------------------ */
-  /* Marker helpers                                                      */
-  /* Marker DOM:  div.pointer-events-auto[style=left/top] > button[aria-label]
-     Completed markers have "(completed)" at the end of aria-label.      */
+  /* Marker layer                                                        */
+  /* The site paints the pins on <canvas id="map-pins">. What can be     */
+  /* clicked are invisible buttons in the shadow root of #map-pin-buttons: */
+  /*   <button aria-label="Chest (Completed) (15 Oroberyl)"               */
+  /*           style="left; top; width; height">   (screen px at this zoom) */
+  /* and "Group of N points (n/N completed)" for the site's own groups.  */
+  /* A marker's map position is therefore (left + width/2) / zoom.       */
   /* ------------------------------------------------------------------ */
 
-  // "(completed)" may sit anywhere in the label (e.g. "Chest (completed) (30 Originium)"),
-  // and completed markers are also dimmed with the opacity-50 class.
+  const PIN_HOST_SEL = '#map-pin-buttons';
+  const MAP_BOX_SEL = '#map-svg-canvas-container';
+  const NUMRE = '(-?[\\d.]+(?:e[+-]?\\d+)?)';
+  const RE_VIEW3D = new RegExp(`translate3d\\(\\s*${NUMRE}px\\s*,\\s*${NUMRE}px[^)]*\\)\\s*scale\\(\\s*${NUMRE}`, 'i');
+  const RE_VIEW2D = new RegExp(`translate\\(\\s*${NUMRE}(?:px)?[\\s,]+${NUMRE}(?:px)?\\s*\\)\\s*scale\\(\\s*${NUMRE}`, 'i');
+
+  // "(completed)" may sit anywhere in the label (e.g. "Chest (Completed) (30 Oroberyl)")
   const baseLabel = (btn) =>
     (btn.getAttribute('aria-label') || '').replace(/\s*\(completed\)/gi, '').trim();
-  const isDone = (btn) =>
-    /\(completed\)/i.test(btn.getAttribute('aria-label') || '') || btn.classList.contains('opacity-50');
-  // The key must survive a layer switch, which appends/removes a "(layer name)" part of the
-  // label (and a completed state change): so every parenthesised part is left out of it.
+  const isDone = (btn) => /\(completed\)/i.test(btn.getAttribute('aria-label') || '');
+  // The key must survive a floor switch (which adds/removes "(Underground)" and the like) and a
+  // change of the completed state: so every parenthesised part is left out of it.
   const keyLabel = (btn) => baseLabel(btn).replace(/\s*\([^()]*\)/g, '').trim();
-  const keyOf = (wrap, btn) => `${wrap.style.left}|${wrap.style.top}|${keyLabel(btn)}`;
+  const GROUP_RE = /^Group of \d+ points/i;
+  // markers of another floor are faded by the site and carry the floor name at the end
+  const GHOST_RE = /\((?:Underground|Surface|Interior|Basement\s*-?\d+|Floor\s*\+?-?\d+)\)\s*$/i;
 
-  function asMarker(btn) {
-    const wrap = btn && btn.parentElement;
-    if (!wrap || !wrap.classList.contains('pointer-events-auto')) return null;
-    // clusters ("Cluster of N POIs") are groups, not single points: leave them to the site
-    if (/^Cluster of \d+ POIs/i.test(btn.getAttribute('aria-label') || '')) return null;
-    if (!wrap.style.left || !wrap.style.top) return null;
-    return { btn, wrap, key: keyOf(wrap, btn) };
+  function pinHost() {
+    return document.querySelector(PIN_HOST_SEL);
   }
 
-  function markerFrom(target) {
-    if (!(target instanceof Element)) return null;
-    return asMarker(target.closest('button[aria-label]'));
+  function pinRoot() {
+    const h = pinHost();
+    if (!h) return null;
+    if (h.shadowRoot) return h.shadowRoot;
+    try {
+      return (typeof chrome !== 'undefined' && chrome.dom && chrome.dom.openOrClosedShadowRoot && chrome.dom.openOrClosedShadowRoot(h)) || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /* The map view = the transform of the <svg> in the map container: translate3d(x, y) scale(s). */
+  function getView() {
+    const box = document.querySelector(MAP_BOX_SEL);
+    const svg = box && box.querySelector(':scope > svg');
+    if (!svg) return null;
+    const st = svg.getAttribute('style') || '';
+    const m = RE_VIEW3D.exec(st) || RE_VIEW2D.exec(svg.getAttribute('transform') || '') || RE_VIEW2D.exec(st);
+    if (!m || !(+m[3] > 0)) return null;
+    return { x: +m[1], y: +m[2], s: +m[3], box, rect: box.getBoundingClientRect() };
+  }
+
+  function asMarker(btn, s) {
+    const label = btn.getAttribute('aria-label') || '';
+    if (!label || GROUP_RE.test(label)) return null;
+    const l = parseFloat(btn.style.left);
+    const t = parseFloat(btn.style.top);
+    if (!isFinite(l) || !isFinite(t) || !(s > 0)) return null;
+    const w = parseFloat(btn.style.width) || 40;
+    const h = parseFloat(btn.style.height) || 40;
+    const x = (l + w / 2) / s;
+    const y = (t + h / 2) / s;
+    const kl = keyLabel(btn);
+    return { btn, label, kl, x, y, key: `${Math.round(x)}|${Math.round(y)}|${kl}`, ghost: GHOST_RE.test(label) };
   }
 
   function* markers() {
-    for (const btn of document.querySelectorAll('div.pointer-events-auto > button[aria-label]')) {
-      const m = asMarker(btn);
+    const root = pinRoot();
+    const v = getView();
+    if (!root || !v) return;
+    for (const btn of root.querySelectorAll('button[aria-label]')) {
+      const m = asMarker(btn, v.s);
       if (m) yield m;
     }
   }
 
-  function findByKey(key) {
-    for (const m of markers()) if (m.key === key) return m;
+  // The pin (single marker) under an event, found through the shadow root's event path.
+  function pinButtonFrom(e) {
+    const path = e.composedPath ? e.composedPath() : [];
+    for (const n of path) {
+      if (n instanceof HTMLButtonElement && n.hasAttribute('aria-label')) {
+        const root = n.getRootNode();
+        if (root instanceof ShadowRoot && root.host && root.host.matches(PIN_HOST_SEL)) return n;
+      }
+    }
+    return null;
+  }
+
+  function markerFromEvent(e) {
+    const btn = pinButtonFrom(e);
+    const v = btn && getView();
+    return btn && v ? asMarker(btn, v.s) : null;
+  }
+
+  const isGroupEvent = (e) => {
+    const b = pinButtonFrom(e);
+    return !!b && GROUP_RE.test(b.getAttribute('aria-label') || '');
+  };
+
+  // all single markers by label, for quick matching of many selected entries
+  function indexMarkers() {
+    const idx = new Map();
+    for (const m of markers()) {
+      const a = idx.get(m.kl);
+      if (a) a.push(m);
+      else idx.set(m.kl, [m]);
+    }
+    return idx;
+  }
+  const lookup = (idx, e) => (idx.get(e.l) || []).find((m) => Math.abs(m.x - e.x) <= 2 && Math.abs(m.y - e.y) <= 2) || null;
+  function findEntry(e) {
+    for (const m of markers()) {
+      if (m.kl === e.l && Math.abs(m.x - e.x) <= 2 && Math.abs(m.y - e.y) <= 2) return m;
+    }
     return null;
   }
 
   /* ------------------------------------------------------------------ */
   /* Selection + highlight                                               */
+  /* The pins are canvas pixels, so the highlight is a canvas of our own */
+  /* over the marker layer: one ring per selected marker, positioned     */
+  /* from the map coordinates in the selection.                          */
   /* ------------------------------------------------------------------ */
 
-  function paint() {
-    if (!selected.size) {
-      for (const el of document.querySelectorAll(`[${SEL_ATTR}]`)) el.removeAttribute(SEL_ATTR);
-      return;
-    }
-    for (const m of markers()) {
-      const on = selected.has(m.key);
-      if (on !== m.wrap.hasAttribute(SEL_ATTR)) {
-        if (on) m.wrap.setAttribute(SEL_ATTR, '');
-        else m.wrap.removeAttribute(SEL_ATTR);
+  // key of a selected marker, tolerant to rounding differences between zoom levels
+  function selKey(m) {
+    const bx = Math.round(m.x);
+    const by = Math.round(m.y);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        const k = `${bx + dx}|${by + dy}|${m.kl}`;
+        if (selected.has(k)) return k;
       }
     }
-    for (const el of mergedPool.values()) {
-      el.toggleAttribute(SEL_ATTR, memberMarkers(el).some((m) => selected.has(m.key)));
-    }
+    return null;
   }
-
-  // real markers folded into one of our merged clusters
-  const memberMarkers = (el) => ((el._efms && el._efms.members) || []).map((it) => asMarker(it.btn)).filter(Boolean);
+  const isSel = (m) => !!selKey(m);
+  const selEntry = (m) => ({ x: m.x, y: m.y, l: m.kl });
 
   function toggleSelect(m) {
-    if (selected.has(m.key)) {
-      selected.delete(m.key);
-      m.wrap.removeAttribute(SEL_ATTR);
-    } else {
-      selected.add(m.key);
-      m.wrap.setAttribute(SEL_ATTR, '');
-    }
+    const k = selKey(m);
+    if (k) selected.delete(k);
+    else selected.set(m.key, selEntry(m));
+    startPaint();
+    paint(true);
     updateHud();
   }
 
   function clearSelection() {
     selected.clear();
     closeMenu();
-    paint();
+    paint(true);
     updateHud();
   }
 
-  // The site re-renders markers while panning/zooming: re-apply highlight.
-  let raf = 0;
-  const schedulePaint = () => {
-    if (raf) return;
-    raf = requestAnimationFrame(() => {
-      raf = 0;
-      paint();
-    });
-  };
-  new MutationObserver((muts) => {
-    if (!selected.size) return;
-    for (const m of muts) {
-      if (m.type === 'childList') return schedulePaint();
-      const t = m.target;
-      if (t.nodeType === 1 && (t.matches('div.pointer-events-auto') || t.matches('button[aria-label]'))) {
-        return schedulePaint();
+  let hl = null;
+  let hlSig = '';
+  let hlRaf = 0;
+
+  function paint(force) {
+    if (!selected.size) {
+      if (hl && hl.dataset.drawn === '1') {
+        hl.getContext('2d').clearRect(0, 0, hl.width, hl.height);
+        hl.dataset.drawn = '0';
+        hlSig = '';
       }
+      return;
     }
-  }).observe(document.documentElement, {
-    childList: true,
-    subtree: true,
-    attributes: true,
-    attributeFilter: ['style', 'aria-label'],
-  });
+    const layer = document.getElementById('poi-markers-overlay');
+    const host = pinHost();
+    const v = getView();
+    if (!layer || !host || !v) return;
+    if (!hl || hl.parentElement !== layer) {
+      if (hl) hl.remove();
+      hl = document.createElement('canvas');
+      hl.className = 'efms-hl';
+      hl.setAttribute('aria-hidden', 'true');
+      layer.appendChild(hl);
+    }
+    const box = layer.getBoundingClientRect();
+    const pr = host.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const sig = `${pr.left.toFixed(1)}|${pr.top.toFixed(1)}|${v.s}|${box.width}|${box.height}|${dpr}|${selected.size}`;
+    if (sig === hlSig && !force) return;
+    hlSig = sig;
+    const W = Math.max(1, Math.round(box.width * dpr));
+    const H = Math.max(1, Math.round(box.height * dpr));
+    if (hl.width !== W || hl.height !== H) {
+      hl.width = W;
+      hl.height = H;
+    }
+    const ctx = hl.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, box.width, box.height);
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#22d3ee';
+    ctx.fillStyle = 'rgba(34, 211, 238, 0.14)';
+    ctx.shadowColor = 'rgba(34, 211, 238, 0.85)';
+    ctx.shadowBlur = 12;
+    const ox = pr.left - box.left;
+    const oy = pr.top - box.top;
+    for (const e of selected.values()) {
+      const px = ox + e.x * v.s;
+      const py = oy + e.y * v.s;
+      if (px < -30 || py < -30 || px > box.width + 30 || py > box.height + 30) continue;
+      ctx.beginPath();
+      ctx.arc(px, py, 19, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+    hl.dataset.drawn = '1';
+  }
+
+  // follows panning / zooming while something is selected
+  function paintLoop() {
+    hlRaf = 0;
+    paint();
+    if (selected.size) hlRaf = requestAnimationFrame(paintLoop);
+  }
+  function startPaint() {
+    if (!hlRaf) hlRaf = requestAnimationFrame(paintLoop);
+  }
 
   /* ------------------------------------------------------------------ */
   /* HUD / toast                                                         */
@@ -164,28 +277,16 @@
   function openMenu(x, y) {
     closeMenu();
 
-    const idx = new Map();
-    for (const m of markers()) idx.set(m.key, m);
+    const idx = indexMarkers();
     let todo = 0;
     let done = 0;
     let away = 0;
-    for (const key of selected) {
-      const m = idx.get(key);
+    for (const e of selected.values()) {
+      const m = lookup(idx, e);
       if (!m) away++;
       else if (isDone(m.btn)) done++;
       else todo++;
     }
-
-    console.log(
-      LOG,
-      'selection',
-      [...selected].map((key) => {
-        const m = idx.get(key);
-        return m
-          ? { key, label: m.btn.getAttribute('aria-label'), cls: m.btn.className, done: isDone(m.btn) }
-          : { key, missing: true };
-      })
-    );
 
     const el = document.createElement('div');
     el.className = 'efms-menu';
@@ -220,7 +321,7 @@
     if (away) {
       const note = document.createElement('div');
       note.className = 'efms-note';
-      note.textContent = `${away} selected marker(s) are not on screen and will be skipped`;
+      note.textContent = `${away} selected marker(s) are off screen: the camera will visit them`;
       el.appendChild(note);
     }
 
@@ -261,27 +362,27 @@
     btn.dispatchEvent(new MouseEvent('auxclick', up));
   }
 
-  async function waitForChange(key, before, ms) {
+  async function waitForChange(entry, before, ms) {
     const end = performance.now() + ms;
     while (performance.now() < end) {
       await sleep(40);
-      const m = findByKey(key);
+      const m = findEntry(entry);
       if (!m) return true; // marker vanished (e.g. "hide completed" is on)
       if (isDone(m.btn) !== before) return true;
     }
     return false;
   }
 
-  async function toggleNative(key) {
-    const first = findByKey(key);
+  async function toggleNative(entry) {
+    const first = findEntry(entry);
     if (!first) return false;
     const before = isDone(first.btn);
     const modes = preferredMode === 'contextmenu' ? ['contextmenu', 'pointer'] : ['pointer', 'contextmenu'];
     for (const mode of modes) {
-      const m = findByKey(key);
+      const m = findEntry(entry);
       if (!m) return true;
       simulateRightClick(m.btn, mode);
-      if (await waitForChange(key, before, 450)) {
+      if (await waitForChange(entry, before, 450)) {
         preferredMode = mode;
         return true;
       }
@@ -294,29 +395,29 @@
     busy = true;
     closeMenu();
 
-    const keys = [...selected];
+    const entries = [...selected.entries()];
     let ok = 0;
     let fail = 0;
-    let skipped = 0;
     let streak = 0;
     let aborted = false;
     const away = [];
 
-    for (let i = 0; i < keys.length; i++) {
-      updateHud(`Working\u2026 ${i + 1}/${keys.length}`);
-      const m = findByKey(keys[i]);
+    for (let i = 0; i < entries.length; i++) {
+      updateHud(`Working\u2026 ${i + 1}/${entries.length}`);
+      const [key, entry] = entries[i];
+      const m = findEntry(entry);
       if (!m) {
-        away.push(keys[i]);
+        away.push([key, entry]);
         continue;
       }
       if (isDone(m.btn) === wantDone) continue; // already in the desired state
-      const res = await toggleNative(keys[i]);
+      const res = await toggleNative(entry);
       if (res) {
         ok++;
         streak = 0;
       } else {
         fail++;
-        console.warn(LOG, 'site did not react to simulated right-click for', keys[i]);
+        console.warn(LOG, 'site did not react to simulated right-click for', key);
         if (++streak >= 2) {
           aborted = true;
           break;
@@ -325,50 +426,49 @@
       await sleep(60);
     }
 
-    // Markers that are not on screen: move the camera to each of them, mark it, come back.
-    const unresolved = new Set();
+    // Markers that are not on screen (or hidden inside a group of the site): move the camera
+    // to each of them, zoom in a little if needed, mark it, and come back.
+    const unresolved = new Map();
     if (away.length && !aborted) {
       const home = readView();
-      const origin = home && { cx: (home.rect.width / 2 - home.x) / home.s, cy: (home.rect.height / 2 - home.y) / home.s };
-      const pos = (key) => {
-        const [l, t] = key.split('|');
-        return { l: parseFloat(l), t: parseFloat(t) };
-      };
-      const todoKeys = away.slice();
+      const origin = home && { cx: (home.rect.width / 2 - home.x) / home.s, cy: (home.rect.height / 2 - home.y) / home.s, s: home.s };
+      const todoList = away.slice();
       let at = null;
       camRestoring = true; // no smoothing, no saving of the camera while travelling
       snapSmooth();
       try {
-        while (todoKeys.length && !aborted) {
-          // nearest next
+        while (todoList.length && !aborted) {
           let bi = 0;
           if (at) {
             let bd = Infinity;
-            todoKeys.forEach((k, i) => {
-              const p = pos(k);
-              const d = Math.hypot(p.l - at.l, p.t - at.t);
+            todoList.forEach(([, e], i) => {
+              const d = Math.hypot(e.x - at.x, e.y - at.y);
               if (d < bd) {
                 bd = d;
                 bi = i;
               }
             });
           }
-          const key = todoKeys.splice(bi, 1)[0];
-          at = pos(key);
-          updateHud(`Working\u2026 off-screen ${away.length - todoKeys.length}/${away.length}`);
-          const point = (w) => {
-            const ov = sz.overlayEl && parseOverlayEl(sz.overlayEl);
-            return ov ? { x: w.rect.left + ov.x + at.l * ov.s, y: w.rect.top + ov.y + at.t * ov.s } : null;
-          };
-          await panUntil(point, () => !!findByKey(key));
+          const [key, entry] = todoList.splice(bi, 1)[0];
+          at = entry;
+          updateHud(`Working\u2026 off-screen ${away.length - todoList.length}/${away.length}`);
+          const point = (w) => ({ x: w.rect.left + w.x + entry.x * w.s, y: w.rect.top + w.y + entry.y * w.s });
+          const zstate = { way: 0 };
+          await panUntil(point, () => !!findEntry(entry));
+          for (let z = 0; z < 4 && !findEntry(entry); z++) {
+            const v = readView();
+            if (!v) break;
+            await zoomStep(v, -100, zstate); // it may sit inside a group of the site
+            await panUntil(point, () => !!findEntry(entry));
+          }
           await sleep(120);
-          const m = findByKey(key);
-          if (!m) {
-            unresolved.add(key); // e.g. inside a cluster of the site at this zoom
+          if (!findEntry(entry)) {
+            unresolved.set(key, entry);
             continue;
           }
+          const m = findEntry(entry);
           if (isDone(m.btn) === wantDone) continue;
-          if (await toggleNative(key)) {
+          if (await toggleNative(entry)) {
             ok++;
             streak = 0;
           } else {
@@ -377,23 +477,23 @@
           }
           await sleep(60);
         }
-        if (origin) await panUntil((w) => ({ x: w.rect.left + w.x + origin.cx * w.s, y: w.rect.top + w.y + origin.cy * w.s }), () => false);
+        if (origin) await restoreCamera(origin, true);
       } catch (err) {
         console.warn(LOG, 'visiting off-screen markers failed', err);
       } finally {
         camRestoring = false;
       }
-      for (const k of todoKeys) unresolved.add(k); // not reached because of an abort
+      for (const [k, e] of todoList) unresolved.set(k, e); // not reached because of an abort
     }
-    skipped = unresolved.size;
+    const skipped = unresolved.size;
 
     busy = false;
     if (!aborted) {
       // markers that could not be reached stay selected
       selected.clear();
-      for (const k of unresolved) selected.add(k);
+      for (const [k, e] of unresolved) selected.set(k, e);
     }
-    paint();
+    paint(true);
     updateHud();
 
     let msg = `${wantDone ? 'Marked' : 'Unmarked'}: ${ok}`;
@@ -581,12 +681,13 @@
   }
 
   // The site is a React SPA and may re-render the column: keep re-attaching.
-  let mergeBtn = null;
   let smoothBtn = null;
+  let styleBtn = null;
+  let mapStyle = { names: [], active: -1 }; // the site's "Map style" tiles (Game map / Aerial view)
 
-  function makeMergeIcon() {
+  function makeStyleIcon() {
     const svg = svgEl('svg', {
-      class: 'lucide lucide-merge h-5 w-5',
+      class: 'lucide lucide-map h-5 w-5',
       xmlns: SVG_NS,
       width: '24',
       height: '24',
@@ -597,39 +698,34 @@
       'stroke-linecap': 'round',
       'stroke-linejoin': 'round',
     });
-    svg.appendChild(svgEl('circle', { cx: '8', cy: '7.5', r: '3.5' }));
-    svg.appendChild(svgEl('circle', { cx: '17', cy: '9', r: '2.5' }));
-    svg.appendChild(svgEl('circle', { cx: '11.5', cy: '17', r: '4.5' }));
-    svg.appendChild(svgEl('path', { d: 'M4 4L20 20', class: 'efms-slash' }));
+    svg.appendChild(svgEl('polygon', { points: '3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21' }));
+    svg.appendChild(svgEl('line', { x1: '9', x2: '9', y1: '3', y2: '18' }));
+    svg.appendChild(svgEl('line', { x1: '15', x2: '15', y1: '6', y2: '21' }));
     return svg;
   }
 
-  function renderMergeBtn() {
-    if (!mergeBtn) return;
-    const label = `Merge nearby markers: ${MERGE_NAMES[mergeLevel]}${mergeLevel ? ' (fades out by 80% zoom)' : ''} - click to change`;
-    mergeBtn.setAttribute('aria-pressed', String(mergeLevel > 0));
-    mergeBtn.setAttribute('aria-label', label);
-    mergeBtn.title = label;
-    mergeBtn._lvl.textContent = mergeLevel > 0 ? String(mergeLevel) : '';
+  // The "Map style" button replaces the site's own "Map Layers" button (floors are on the slider).
+  function renderStyleBtn() {
+    if (!styleBtn) return;
+    const { names, active } = mapStyle;
+    const known = active >= 0 && names.length > 1;
+    const label = known
+      ? `Map view: ${names[active]} - click to switch to ${names[(active + 1) % names.length]}`
+      : 'Map view: click to switch between the game map and the aerial view';
+    styleBtn.setAttribute('aria-pressed', String(known && active > 0));
+    styleBtn.setAttribute('aria-label', label);
+    styleBtn.title = label;
   }
 
-  function onMergeClick(e) {
-    e.stopPropagation();
-    mergeLevel = (mergeLevel + 1) % MERGE_LEVELS.length;
-    try {
-      localStorage.setItem(MERGE_KEY, String(mergeLevel));
-    } catch (_) {
-      /* ignore */
-    }
-    renderMergeBtn();
-    recomputeMerge();
-    toast(`Merge nearby markers: ${MERGE_NAMES[mergeLevel]}`);
-  }
+  const layersBtn = () =>
+    document.querySelector(`${TOOLBAR_SEL} button[aria-label="Map Layers"]`) ||
+    [...document.querySelectorAll(`${TOOLBAR_SEL} button`)].find((b) => /layers/i.test(`${b.getAttribute('aria-label') || ''} ${b.title || ''}`) && !b.classList.contains('efms-toggle')) ||
+    null;
 
   function ensureToggle() {
-    const buttons = () => [toggleBtn, mergeBtn, smoothBtn].filter(Boolean);
+    const buttons = () => [toggleBtn, smoothBtn].filter(Boolean);
     if (!location.pathname.includes('/interactive-map/')) {
-      for (const b of buttons()) if (b.isConnected) b.remove();
+      for (const b of [...buttons(), styleBtn]) if (b && b.isConnected) b.remove();
       return;
     }
     if (!toggleBtn) {
@@ -640,18 +736,6 @@
       toggleBtn.addEventListener('click', onToggleClick);
       renderToggle();
     }
-    if (!mergeBtn) {
-      mergeBtn = document.createElement('button');
-      mergeBtn.type = 'button';
-      mergeBtn.className = `efms-toggle efms-merge ${TOGGLE_CLASS}`;
-      mergeBtn.appendChild(makeMergeIcon());
-      const lvl = document.createElement('span');
-      lvl.className = 'efms-level';
-      mergeBtn.appendChild(lvl);
-      mergeBtn._lvl = lvl;
-      mergeBtn.addEventListener('click', onMergeClick);
-      renderMergeBtn();
-    }
     if (!smoothBtn) {
       smoothBtn = document.createElement('button');
       smoothBtn.type = 'button';
@@ -660,17 +744,29 @@
       smoothBtn.addEventListener('click', onSmoothClick);
       renderSmoothBtn();
     }
+    if (!styleBtn) {
+      styleBtn = document.createElement('button');
+      styleBtn.type = 'button';
+      styleBtn.className = `efms-toggle efms-style-btn ${TOGGLE_CLASS}`;
+      styleBtn.appendChild(makeStyleIcon());
+      styleBtn.addEventListener('click', onStyleClick);
+      renderStyleBtn();
+    }
     const toolbar = document.querySelector(TOOLBAR_SEL);
     if (toolbar) {
-      for (const b of buttons()) b.classList.remove('efms-floating');
-      if (
-        toolbar.lastElementChild !== smoothBtn ||
-        smoothBtn.previousElementSibling !== mergeBtn ||
-        mergeBtn.previousElementSibling !== toggleBtn
-      ) {
+      for (const b of [...buttons(), styleBtn]) b.classList.remove('efms-floating');
+      if (toolbar.lastElementChild !== smoothBtn || smoothBtn.previousElementSibling !== toggleBtn) {
         toolbar.appendChild(toggleBtn);
-        toolbar.appendChild(mergeBtn);
         toolbar.appendChild(smoothBtn);
+      }
+      // the site's own "Map Layers" button is hidden (the floor slider does its job);
+      // the map view button takes its place
+      const lb = layersBtn();
+      if (lb) {
+        if (!lb.hasAttribute('data-efms-layers-btn')) lb.setAttribute('data-efms-layers-btn', '');
+        if (styleBtn.nextElementSibling !== lb) lb.before(styleBtn);
+      } else if (!styleBtn.isConnected) {
+        toolbar.insertBefore(styleBtn, toolbar.firstElementChild);
       }
     } else {
       // controls not rendered (yet): float at the right edge instead
@@ -681,365 +777,19 @@
     }
   }
 
-  /* ---- marker merging: a second clustering pass in screen space ---- */
-  /* The site clusters markers itself, but leaves many of them overlapping.
-     Here every marker/cluster that sits closer than N screen pixels to a
-     bigger one is folded into it: the originals are hidden and one merged
-     cluster is drawn instead. Because the distance is measured on screen,
-     merged clusters fall apart by themselves as you zoom in. */
-
-  const MERGE_KEY = 'efms:merge-level';
-  const MERGE_LEVELS = [0, 44, 64, 96]; // minimum distance between markers on screen, px (0 = off)
-  const MERGE_NAMES = ['Off', 'Light', 'Normal', 'Strong'];
-  const MERGED_ATTR = 'data-efms-merged';
-  const MERGED_CLASS = 'efms-merged-cluster';
-  const BADGE_STYLE =
-    'background-color: rgb(0, 0, 0); border: 2px solid rgb(255, 255, 255); box-shadow: rgba(0, 0, 0, 0.5) 0px 1px 3px;';
-  const BASE_WRAP = new Set(['absolute', 'pointer-events-auto', 'opacity-25']);
-  const BASE_BTN = new Set(['no-btn-accent', 'relative', 'select-none', 'opacity-50']);
-
-  // Merging fades out as you zoom in: full strength at the site's maximum
-  // zoom-out (5%), none at all from 80% up. The fade is logarithmic, so every
-  // zoom step weakens it by the same amount.
-  const MERGE_FULL_AT = 0.05;
-  const MERGE_OFF_AT = 0.8;
-  function mergeRadius(base, scale) {
-    if (!base || scale >= MERGE_OFF_AT) return 0;
-    if (scale <= MERGE_FULL_AT) return base;
-    const t = Math.log(scale / MERGE_FULL_AT) / Math.log(MERGE_OFF_AT / MERGE_FULL_AT);
-    const r = base * (1 - t);
-    return r < 8 ? 0 : r; // a few pixels would only fuse markers that sit on top of each other anyway
-  }
-
-  let mergeLevel = 2;
-  try {
-    const v = parseInt(localStorage.getItem(MERGE_KEY), 10);
-    if (v >= 0 && v < MERGE_LEVELS.length) mergeLevel = v;
-  } catch (_) {
-    /* keep default */
-  }
-
-  let mergeParent = null;
-  let mergeMO = null;
-  let lastScale = 0;
-  let merging = false;
-  const mergedPool = new Map(); // seed position -> merged cluster element
-
-  function readScale(parent) {
-    const m = /scale\(\s*([\d.]+(?:e[+-]?\d+)?)\s*\)/i.exec(parent.getAttribute('style') || '');
-    return m ? parseFloat(m[1]) : 0;
-  }
-
-  // Markers the site styled specially (e.g. the selected one) are never merged away.
-  function isPinned(w, btn) {
-    if (w.style.zIndex) return true;
-    for (const c of w.classList) if (!BASE_WRAP.has(c)) return true;
-    for (const c of btn.classList) if (!BASE_BTN.has(c)) return true;
-    const circle = btn.firstElementChild;
-    return !!(circle && /border-white|ring|outline|shadow|scale-|z-\d/.test(String(circle.className)));
-  }
-
-  // Parsing a marker is cached per element and only redone when its
-  // position / label / classes really change (zoom frames re-run this often).
-  const mergeCache = new WeakMap();
-
-  function readMarker(w) {
-    const btn = w.firstElementChild;
-    if (!btn || btn.tagName !== 'BUTTON') return null;
-    const circle = btn.firstElementChild;
-    const style = w.getAttribute('style') || '';
-    const label = btn.getAttribute('aria-label') || '';
-    const wc = w.className;
-    const bc = btn.className;
-    const cc = circle ? String(circle.className) : '';
-    const c = mergeCache.get(w);
-    if (c && c.btn === btn && c.style === style && c.label === label && c.wc === wc && c.bc === bc && c.cc === cc) {
-      c.item.taken = false;
-      return c.item;
-    }
-    const left = parseFloat(w.style.left);
-    const top = parseFloat(w.style.top);
-    if (!isFinite(left) || !isFinite(top)) return null;
-    let n = 1;
-    let done = 0;
-    const cm = /^Cluster of (\d+) POIs(?: \((\d+)\/(\d+) completed\))?/.exec(label);
-    if (cm) {
-      n = parseInt(cm[1], 10);
-      done = cm[2] !== undefined ? parseInt(cm[2], 10) : 0;
-    } else if (/\(completed\)/i.test(label)) {
-      done = 1;
-    }
-    const item = {
-      w,
-      btn,
-      left,
-      top,
-      n,
-      done,
-      label,
-      ghost: w.classList.contains('opacity-25'), // marker of another layer
-      pinned: isPinned(w, btn),
-      taken: false,
-    };
-    mergeCache.set(w, { btn, style, label, wc, bc, cc, item });
-    return item;
-  }
-
-  function collectForMerge(parent) {
-    const items = [];
-    for (const w of parent.children) {
-      if (w.classList.contains(MERGED_CLASS)) continue;
-      const it = readMarker(w);
-      if (it) items.push(it);
-    }
-    return items;
-  }
-
-  // Greedy: biggest first; each one absorbs every not-yet-taken marker within R.
-  // Two visible markers are therefore always more than R apart, and the
-  // biggest cluster of a neighbourhood keeps its position.
-  function buildGroups(items, rMap) {
-    const groups = [];
-    const r2 = rMap * rMap;
-    const OFF = 32768;
-    const cellKey = (cx, cy) => (cx + OFF) * 65536 + (cy + OFF);
-    for (const ghost of [false, true]) {
-      const pool = items.filter((it) => it.ghost === ghost && !it.pinned);
-      pool.sort((a, b) => b.n - a.n || a.left - b.left || a.top - b.top);
-      const grid = new Map();
-      for (const it of pool) {
-        const k = cellKey(Math.floor(it.left / rMap), Math.floor(it.top / rMap));
-        const arr = grid.get(k);
-        if (arr) arr.push(it);
-        else grid.set(k, [it]);
-      }
-      for (const seed of pool) {
-        if (seed.taken) continue;
-        seed.taken = true;
-        const members = [seed];
-        const cx = Math.floor(seed.left / rMap);
-        const cy = Math.floor(seed.top / rMap);
-        for (let dx = -1; dx <= 1; dx++) {
-          for (let dy = -1; dy <= 1; dy++) {
-            const arr = grid.get(cellKey(cx + dx, cy + dy));
-            if (!arr) continue;
-            for (const it of arr) {
-              if (it.taken) continue;
-              const ex = it.left - seed.left;
-              const ey = it.top - seed.top;
-              if (ex * ex + ey * ey <= r2) {
-                it.taken = true;
-                members.push(it);
-              }
-            }
-          }
-        }
-        if (members.length > 1) groups.push({ seed, members, ghost });
-      }
-    }
-    return groups;
-  }
-
-  function makeBadge(cls, textCls) {
-    const d = document.createElement('div');
-    d.className = cls;
-    d.setAttribute('style', BADGE_STYLE);
-    const sp = document.createElement('span');
-    sp.className = textCls;
-    d.appendChild(sp);
-    return d;
-  }
-
-  // Zoom in on a merged cluster by "scrolling the wheel" over it a few notches.
-  function zoomInAt(el) {
-    const r = el.getBoundingClientRect();
-    const x = r.left + r.width / 2;
-    const y = r.top + r.height / 2;
-    const target =
-      document.querySelector('#map-canvas-wrapper svg') || document.getElementById('map-canvas-wrapper') || el;
-    let i = 0;
-    const step = () => {
-      target.dispatchEvent(
-        new WheelEvent('wheel', {
-          bubbles: true,
-          cancelable: true,
-          composed: true,
-          view: window,
-          clientX: x,
-          clientY: y,
-          deltaY: -100,
-          deltaMode: 0,
-        })
-      );
-      if (++i < 3) setTimeout(step, 60);
-    };
-    step();
-  }
-
-  function createMergedEl() {
-    const w = document.createElement('div');
-    w.className = `absolute pointer-events-auto ${MERGED_CLASS}`;
-    w.setAttribute('style', 'transform: translate(-50%, -50%) scale(var(--marker-scale, 1)); touch-action: none;');
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.setAttribute('draggable', 'false');
-    btn.className = 'no-btn-accent relative select-none';
-    const count = makeBadge(
-      'absolute -top-1 -right-1 pointer-events-none rounded-full min-w-[20px] h-[20px] flex items-center justify-center px-1',
-      'text-2xs font-bold text-white'
-    );
-    const prog = makeBadge(
-      'absolute -top-1 -left-1 pointer-events-none rounded-full px-1 py-0 min-w-[20px] text-center',
-      'text-[9px] font-bold text-white'
-    );
-    btn.append(count, prog);
-    w.appendChild(btn);
-    w._efms = { count, prog, circle: null, iconSig: '' };
-
-    let down = null;
-    btn.addEventListener('pointerdown', (e) => {
-      down = { x: e.clientX, y: e.clientY };
-    });
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const moved = down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > 6;
-      down = null;
-      if (!moved) zoomInAt(w);
-    });
-    return w;
-  }
-
-  function updateMergedEl(el, g) {
-    const st = el._efms;
-    st.members = g.members;
-    for (const it of g.members) it.w._efmsGroup = el;
-    let n = 0;
-    let done = 0;
-    for (const m of g.members) {
-      n += m.n;
-      done += m.done;
-    }
-    el.style.left = `${g.seed.left}px`;
-    el.style.top = `${g.seed.top}px`;
-    el.classList.toggle('opacity-25', g.ghost);
-
-    const btn = el.firstElementChild;
-    const layer = g.ghost ? /\(([^()]+)\)\s*$/.exec(g.seed.label) : null;
-    btn.setAttribute(
-      'aria-label',
-      `Cluster of ${n} POIs (${done}/${n} completed)${layer ? ` (${layer[1]})` : ''}`
-    );
-    btn.classList.toggle('opacity-50', done === n);
-    st.count.firstElementChild.textContent = String(n);
-    st.prog.firstElementChild.textContent = `${done}/${n}`;
-
-    // look of the biggest member (icon + colour)
-    const circle = g.seed.btn.firstElementChild;
-    const img = circle ? circle.querySelector('img') : null;
-    const sig = circle
-      ? `${circle.getAttribute('style') || ''}|${circle.className}|${img ? img.getAttribute('src') : ''}`
-      : '';
-    if (sig !== st.iconSig) {
-      if (st.circle) st.circle.remove();
-      st.circle = circle ? circle.cloneNode(true) : document.createElement('div');
-      btn.insertBefore(st.circle, btn.firstChild);
-      st.iconSig = sig;
-    }
-  }
-
-  function applyGroups(parent, items, groups) {
-    const hidden = new Set();
-    for (const g of groups) for (const m of g.members) hidden.add(m.w);
-    for (const it of items) {
-      const want = hidden.has(it.w);
-      if (want !== it.w.hasAttribute(MERGED_ATTR)) {
-        if (want) it.w.setAttribute(MERGED_ATTR, '');
-        else it.w.removeAttribute(MERGED_ATTR);
-      }
-    }
-    const used = new Set();
-    for (const g of groups) {
-      const key = `${g.seed.left}|${g.seed.top}|${g.ghost}`;
-      let el = mergedPool.get(key);
-      if (!el) {
-        el = createMergedEl();
-        mergedPool.set(key, el);
-      }
-      updateMergedEl(el, g);
-      if (el.parentElement !== parent) parent.appendChild(el);
-      used.add(key);
-    }
-    if (selected.size) schedulePaint();
-    for (const [key, el] of mergedPool) {
-      if (!used.has(key)) {
-        el.remove();
-        mergedPool.delete(key);
-      }
-    }
-  }
-
-  function recomputeMerge() {
-    const parent = mergeParent;
-    if (merging || !parent || !parent.isConnected) return;
-    merging = true;
-    try {
-      const scale = readScale(parent);
-      const radius = mergeRadius(MERGE_LEVELS[mergeLevel], scale);
-      lastScale = scale;
-      const items = collectForMerge(parent);
-      const groups = radius > 0 && scale > 0 ? buildGroups(items, radius / scale) : [];
-      applyGroups(parent, items, groups);
-    } catch (err) {
-      console.warn(LOG, 'marker merging failed', err);
-    } finally {
-      merging = false;
-    }
-  }
-
-  function onMergeMutations(records) {
-    const parent = mergeParent;
-    if (!parent) return;
-    const isOurs = (n) => n.nodeType === 1 && n.classList.contains(MERGED_CLASS);
-    for (const r of records) {
-      if (r.type === 'childList') {
-        for (const n of r.addedNodes) if (!isOurs(n)) return recomputeMerge();
-        for (const n of r.removedNodes) if (!isOurs(n)) return recomputeMerge();
-      } else if (readScale(parent) !== lastScale) {
-        return recomputeMerge(); // zoomed (a pure pan does not change the grouping)
-      }
-    }
-  }
-
-  function ensureMergeObserver() {
-    const parent = findOverlayEl();
-    if (parent === mergeParent) return;
-    if (mergeMO) mergeMO.disconnect();
-    mergeMO = null;
-    mergedPool.clear();
-    mergeParent = parent;
-    lastScale = 0;
-    if (!parent) return;
-    mergeMO = new MutationObserver(onMergeMutations);
-    mergeMO.observe(parent, { childList: true, attributes: true, attributeFilter: ['style'] });
-    recomputeMerge();
-  }
-
   /* ---- smooth zoom ---- */
-  /* The site changes the map scale in jumps (one jump per wheel notch).
-     Here every scale change the site writes is caught before it is painted
-     and replaced by an animation: the displayed transform glides to the new
-     one in about 200 ms and keeps the same point under the cursor. Panning
-     is not delayed. Three things carry the view and are animated together:
-     the tile layer (svg <g transform>), the marker layer (div style) and the
-     zone names (svg <text x y>, which the site recomputes in screen space). */
+  /* The site paints the markers on a canvas and redraws everything for every
+     new scale, so the old trick (animating the site's own transforms) cannot
+     work any more. Instead one wheel notch is split into many small wheel
+     events that are sent to the site frame by frame: the site zooms in small
+     steps and the zoom looks smooth.
+     The first wheel input of a page load is left alone and only measured (how
+     much the site zooms per pixel of wheel delta). That is what makes the
+     splitting safe: it only works if the site's zoom is proportional to the
+     wheel delta. If a check shows it is not, smooth zoom switches itself off. */
 
   const SMOOTH_KEY = 'efms:smooth-zoom';
-  const SMOOTH_TAU = 75; // ms: the displayed scale closes ~63% of the remaining gap every 75 ms
-  const SMOOTH_MAX_JUMP = 8; // bigger scale jumps (e.g. "fit map") are shown at once
-  const NUM = '(-?[\\d.]+(?:e[+-]?\\d+)?)';
-  const RE_TILES = new RegExp(`translate\\(\\s*${NUM}[\\s,]+${NUM}\\s*\\)\\s*scale\\(\\s*${NUM}\\s*\\)`, 'i');
-  const RE_OVERLAY = new RegExp(`translate\\(\\s*${NUM}px\\s*,\\s*${NUM}px\\s*\\)\\s*scale\\(\\s*${NUM}\\s*\\)`, 'i');
-  const RE_MSCALE = new RegExp(`--marker-scale:\\s*${NUM}`);
+  const SMOOTH_TAU = 80; // ms: the remaining wheel delta shrinks by ~63% every 80 ms
 
   let smoothOn = true;
   try {
@@ -1050,292 +800,131 @@
 
   let camRestoring = false; // see "Remember the camera position"
 
-  // tiles / overlay: { t: what the site wants, d: what is shown, anchor: map point that stays put }
-  const sz = { tilesEl: null, overlayEl: null, floorEl: null, labelsEl: null, mo: null, tiles: null, overlay: null, floor: null, raf: 0, last: 0 };
+  const wz = { pending: 0, x: 0, y: 0, target: null, raf: 0, last: 0, k: 0, cal: null, run: null, bad: false, verified: false };
+  const zoomNow = () => {
+    const v = getView();
+    return v ? v.s : 0;
+  };
+  const wheelPx = (e) => e.deltaY * (e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1);
 
-  function parseTilesEl(el) {
-    const m = RE_TILES.exec(el.getAttribute('transform') || '');
-    return m ? { x: +m[1], y: +m[2], s: +m[3], m: 1 } : null;
-  }
-
-  function parseOverlayEl(el) {
-    const st = el.getAttribute('style') || '';
-    const m = RE_OVERLAY.exec(st);
-    if (!m) return null;
-    const ms = RE_MSCALE.exec(st);
-    return { x: +m[1], y: +m[2], s: +m[3], m: ms ? +ms[1] : 1 / +m[3] };
-  }
-
-  function writeTiles(el, v) {
-    const str = `translate(${v.x}, ${v.y}) scale(${v.s})`;
-    if (el.getAttribute('transform') !== str) el.setAttribute('transform', str);
-  }
-
-  function writeOverlay(el, v) {
-    const st = el.getAttribute('style') || '';
-    const n = st
-      .replace(RE_OVERLAY, `translate(${v.x}px, ${v.y}px) scale(${v.s})`)
-      .replace(RE_MSCALE, `--marker-scale: ${v.m}`);
-    if (n !== st) el.setAttribute('style', n);
-  }
-
-  const newLayer = (v) => ({ t: { ...v }, d: { ...v }, anchor: null });
-  const finite = (v) => v && isFinite(v.x) && isFinite(v.y) && isFinite(v.s) && v.s > 0 && isFinite(v.m) && v.m > 0;
-
-  // The site wrote a new view: remember it as the target, decide what to show.
-  function siteWrite(L, v) {
-    const prev = L.t;
-    L.t = { ...v };
-    const lnStep = Math.log(v.s / prev.s);
-    if (!smoothOn || camRestoring || Math.abs(lnStep) > Math.log(SMOOTH_MAX_JUMP)) {
-      L.d = { ...v };
-      L.anchor = null;
-    } else if (Math.abs(lnStep) > 1e-4) {
-      // zoom step: the point that stays fixed on screen is the zoom anchor (the cursor)
-      const k = prev.s - v.s;
-      L.anchor = { x: (v.x - prev.x) / k, y: (v.y - prev.y) / k };
-    } else {
-      // pan: follow at once, a running zoom animation carries on
-      L.d.x += v.x - prev.x;
-      L.d.y += v.y - prev.y;
-    }
-  }
-
-  function stepLayer(L, a) {
-    const T = L.t;
-    const D = L.d;
-    const lnS = Math.log(T.s / D.s);
-    const lnM = Math.log(T.m / D.m);
-    if (Math.abs(lnS) < 2e-4 && Math.abs(lnM) < 2e-4 && Math.hypot(T.x - D.x, T.y - D.y) < 0.1) {
-      L.d = { ...T };
-      L.anchor = null;
-      return false;
-    }
-    const sNew = D.s * Math.exp(lnS * a);
-    const A = L.anchor;
-    // continuous path: the anchor keeps its current screen position ...
-    let cx = D.x;
-    let cy = D.y;
-    // ... blended with the ideal one: the anchor on its target screen position
-    let ix = T.x;
-    let iy = T.y;
-    if (A) {
-      cx = D.x + (D.s - sNew) * A.x;
-      cy = D.y + (D.s - sNew) * A.y;
-      ix = T.x + (T.s - sNew) * A.x;
-      iy = T.y + (T.s - sNew) * A.y;
-    }
-    D.x = cx + (ix - cx) * a;
-    D.y = cy + (iy - cy) * a;
-    D.s = sNew;
-    D.m = D.m * Math.exp(lnM * a);
-    return true;
-  }
-
-  const labelTexts = () => (sz.labelsEl ? sz.labelsEl.querySelectorAll('text') : []);
-
-  function setNum(el, name, v, exact) {
-    const cur = el.getAttribute(name);
-    if (exact !== undefined) {
-      if (cur !== exact) el.setAttribute(name, exact);
-    } else if (Math.abs(parseFloat(cur) - v) > 0.0005) {
-      el.setAttribute(name, String(Math.round(v * 1000) / 1000));
-    }
-  }
-
-  // Zone names sit in screen space: place them from the displayed view.
-  function syncLabels(final) {
-    if (!sz.tiles) return;
-    const D = sz.tiles.d;
-    for (const t of labelTexts()) {
-      const L = t._efms;
-      if (!L) continue;
-      if (final) {
-        setNum(t, 'x', 0, L.sx);
-        setNum(t, 'y', 0, L.sy);
-      } else {
-        setNum(t, 'x', D.x + D.s * L.xm);
-        setNum(t, 'y', D.y + D.s * L.ym);
-      }
-    }
-  }
-
-  function syncDisplay(final) {
-    if (sz.tilesEl && sz.tiles) writeTiles(sz.tilesEl, sz.tiles.d);
-    if (sz.overlayEl && sz.overlay) writeOverlay(sz.overlayEl, sz.overlay.d);
-    if (sz.floorEl && sz.floor) writeOverlay(sz.floorEl, sz.floor.d);
-    syncLabels(final);
-  }
-
-  function readLabel(t) {
-    const x = parseFloat(t.getAttribute('x'));
-    const y = parseFloat(t.getAttribute('y'));
-    const T = sz.tiles && sz.tiles.t;
-    if (!T || !isFinite(x) || !isFinite(y)) return;
-    t._efms = { xm: (x - T.x) / T.s, ym: (y - T.y) / T.s, sx: t.getAttribute('x'), sy: t.getAttribute('y') };
-  }
-
-  function smoothFrame(now) {
-    sz.raf = 0;
-    const dt = Math.min(64, Math.max(1, now - sz.last));
-    sz.last = now;
-    const a = 1 - Math.exp(-dt / SMOOTH_TAU);
-    let moving = false;
-    for (const L of [sz.tiles, sz.overlay, sz.floor]) if (L && stepLayer(L, a)) moving = true;
-    syncDisplay(!moving);
-    if (sz.mo) sz.mo.takeRecords(); // our own writes are not "site writes"
-    if (moving) sz.raf = requestAnimationFrame(smoothFrame);
-  }
-
-  function startSmoothLoop() {
-    if (sz.raf) return;
-    sz.last = performance.now();
-    sz.raf = requestAnimationFrame(smoothFrame);
-  }
-
-  function layersDiffer() {
-    for (const L of [sz.tiles, sz.overlay, sz.floor]) {
-      if (L && (L.d.s !== L.t.s || L.d.m !== L.t.m || L.d.x !== L.t.x || L.d.y !== L.t.y)) return true;
-    }
-    return false;
-  }
-
-  function onSmoothMutations(records) {
-    let tilesDirty = false;
-    let overlayDirty = false;
-    let floorDirty = false;
-    const labels = new Set();
-    for (const r of records) {
-      if (r.target === sz.tilesEl) tilesDirty = true;
-      else if (r.target === sz.overlayEl) overlayDirty = true;
-      else if (r.target === sz.floorEl) floorDirty = true;
-      else if (r.type === 'attributes') labels.add(r.target);
-      else {
-        for (const n of r.addedNodes) {
-          if (n.nodeType !== 1) continue;
-          if (n.tagName === 'text') labels.add(n);
-          else for (const t of n.querySelectorAll('text')) labels.add(t);
-        }
-      }
-    }
-    // the tile layer first: label positions are derived from it
-    if (tilesDirty && sz.tilesEl) {
-      const v = parseTilesEl(sz.tilesEl);
-      if (finite(v)) {
-        if (sz.tiles) siteWrite(sz.tiles, v);
-        else sz.tiles = newLayer(v);
-      }
-    }
-    if (overlayDirty && sz.overlayEl) {
-      const v = parseOverlayEl(sz.overlayEl);
-      if (finite(v)) {
-        if (sz.overlay) siteWrite(sz.overlay, v);
-        else sz.overlay = newLayer(v);
-      }
-    }
-    if (floorDirty && sz.floorEl) {
-      const v = parseOverlayEl(sz.floorEl);
-      if (finite(v)) {
-        if (sz.floor) siteWrite(sz.floor, v);
-        else sz.floor = newLayer(v);
-      }
-    }
-    for (const t of labels) readLabel(t);
-
-    if (layersDiffer()) {
-      syncDisplay(false); // put the displayed values back before anything is painted
-      startSmoothLoop();
-    }
-    sz.mo.takeRecords();
-  }
-
-  /* Main map: <g> around #tiles-layer. Extra layers (interiors / sub-levels) may
-     render their tiles without that id, so fall back to the pan/zoom <g> that is a
-     direct child of the map <svg> and carries "translate(x, y) scale(s)". */
-  function findTilesEl() {
-    const byId = (document.getElementById('tiles-layer') || {}).parentElement;
-    if (byId && parseTilesEl(byId)) return byId;
-    const svg = document.querySelector('#map-svg-canvas-container > svg') || document.querySelector('#interactive-map-page svg');
-    if (svg) {
-      for (const g of svg.children) {
-        if (g.tagName === 'g' && g !== byId && parseTilesEl(g)) return g;
-      }
-    }
-    return byId || null;
-  }
-
-  /* Marker layer: the div that carries "translate(Xpx, Ypx) scale(s)". */
-  function findOverlayEl() {
-    const root = document.getElementById('poi-markers-overlay');
-    if (root) {
-      for (const d of root.querySelectorAll(':scope > div, :scope > div > div')) {
-        if (parseOverlayEl(d)) return d;
-      }
-      const first = root.querySelector(':scope > div');
-      if (first) return first;
-    }
-    const page = document.querySelector('#map-canvas-wrapper') || document.querySelector('#interactive-map-page');
-    if (page) {
-      for (const d of page.querySelectorAll('div[style*="--marker-scale"]')) {
-        if (parseOverlayEl(d)) return d;
-      }
-    }
-    return null;
-  }
-
-  /* Interior / floor layer: the site draws the floor plan images in a separate
-     div (#map-v2-floor-layer > div with "translate(Xpx, Ypx) scale(s)"). */
-  function findFloorEl() {
-    const root = document.getElementById('map-v2-floor-layer');
-    if (!root) return null;
-    for (const d of root.children) {
-      if (d.tagName === 'DIV' && parseOverlayEl(d)) return d;
-    }
-    return null;
-  }
-
-  function ensureSmoothZoom() {
-    const tilesEl = findTilesEl();
-    const overlayEl = findOverlayEl();
-    const floorEl = findFloorEl();
-    const labelsEl = document.getElementById('zone-labels-layer');
-    if (tilesEl === sz.tilesEl && overlayEl === sz.overlayEl && floorEl === sz.floorEl && labelsEl === sz.labelsEl) return;
-
-    if (sz.mo) sz.mo.disconnect();
-    cancelAnimationFrame(sz.raf);
-    sz.raf = 0;
-    sz.tilesEl = tilesEl;
-    sz.overlayEl = overlayEl;
-    sz.floorEl = floorEl;
-    sz.labelsEl = labelsEl;
-    const tv = tilesEl && parseTilesEl(tilesEl);
-    const ov = overlayEl && parseOverlayEl(overlayEl);
-    sz.tiles = finite(tv) ? newLayer(tv) : null;
-    sz.overlay = finite(ov) ? newLayer(ov) : null;
-    const fv = floorEl && parseOverlayEl(floorEl);
-    sz.floor = finite(fv) ? newLayer(fv) : null;
-    for (const t of labelTexts()) readLabel(t);
-
-    sz.mo = new MutationObserver(onSmoothMutations);
-    if (tilesEl) sz.mo.observe(tilesEl, { attributes: true, attributeFilter: ['transform'] });
-    if (overlayEl) sz.mo.observe(overlayEl, { attributes: true, attributeFilter: ['style'] });
-    if (floorEl) sz.mo.observe(floorEl, { attributes: true, attributeFilter: ['style'] });
-    if (labelsEl) sz.mo.observe(labelsEl, { subtree: true, childList: true, attributes: true, attributeFilter: ['x', 'y'] });
-  }
-
-  // switching off: show the site's own values at once
+  // switching off / starting a camera move: forget what is still waiting to be sent
   function snapSmooth() {
-    cancelAnimationFrame(sz.raf);
-    sz.raf = 0;
-    for (const L of [sz.tiles, sz.overlay, sz.floor]) {
-      if (L) {
-        L.d = { ...L.t };
-        L.anchor = null;
-      }
-    }
-    syncDisplay(true);
-    if (sz.mo) sz.mo.takeRecords();
+    cancelAnimationFrame(wz.raf);
+    wz.raf = 0;
+    wz.pending = 0;
+    wz.run = null;
   }
+
+  // kept for the periodic tick: nothing to attach, the wheel listener is global
+  function ensureSmoothZoom() {}
+
+  function finishCalibration() {
+    const c = wz.cal;
+    wz.cal = null;
+    if (!c) return;
+    const s1 = zoomNow();
+    if (!(c.s0 > 0 && s1 > 0 && c.sum)) return;
+    const ln = Math.log(s1 / c.s0);
+    if (Math.abs(ln) > 0.01 && ln * -c.sum > 0) wz.k = ln / -c.sum;
+  }
+
+  function checkRun(run) {
+    const actual = Math.log(zoomNow() / run.s0);
+    const expected = -wz.k * run.sum;
+    // the site zooming far MORE than the delta predicts: its zoom is not proportional to it
+    if (Math.abs(expected) > 0.05 && actual * expected > 0 && Math.abs(actual) > Math.abs(expected) * 1.8) {
+      wz.bad = true;
+      console.warn(LOG, 'smooth zoom switched off: the site does not zoom in proportion to the wheel delta', { actual, expected });
+      toast('Smooth zoom switched off: this site version zooms in fixed steps');
+    }
+  }
+
+  function wzFrame(now) {
+    wz.raf = 0;
+    const dt = Math.min(64, Math.max(1, now - wz.last));
+    wz.last = now;
+    // first smoothed input of the session: after two small events make sure the site really zooms
+    // in proportion to them; if it zooms in fixed steps, stop before it jumps further
+    if (wz.run && !wz.verified && wz.run.n >= 2) {
+      const actual = Math.log(zoomNow() / wz.run.s0);
+      const expected = -wz.k * wz.run.sum;
+      if (Math.abs(expected) > 0.005 && actual * expected > 0 && Math.abs(actual) > Math.abs(expected) * 2.5) {
+        wz.bad = true;
+        snapSmooth();
+        console.warn(LOG, 'smooth zoom switched off: the site does not zoom in proportion to the wheel delta', { actual, expected });
+        toast('Smooth zoom switched off: this site version zooms in fixed steps');
+        return;
+      }
+      if (wz.run.n >= 3) wz.verified = true;
+    }
+    let chunk = wz.pending * (1 - Math.exp(-dt / SMOOTH_TAU));
+    if (Math.abs(wz.pending) < 2 || Math.abs(chunk) < 0.5) chunk = wz.pending;
+    wz.pending -= chunk;
+    if (wz.run) {
+      wz.run.sum += chunk;
+      wz.run.n++;
+    }
+    const t = wz.target && wz.target.isConnected ? wz.target : document.querySelector(MAP_BOX_SEL);
+    if (t) {
+      t.dispatchEvent(
+        new WheelEvent('wheel', {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          view: window,
+          clientX: wz.x,
+          clientY: wz.y,
+          deltaY: chunk,
+          deltaMode: 0,
+        })
+      );
+    }
+    if (wz.pending) {
+      wz.raf = requestAnimationFrame(wzFrame);
+    } else if (wz.run) {
+      const run = wz.run;
+      wz.run = null;
+      setTimeout(() => {
+        if (!wz.pending && !wz.raf) checkRun(run);
+      }, 250);
+    }
+  }
+
+  function queueWheel(d, x, y, target) {
+    wz.pending += d;
+    wz.x = x;
+    wz.y = y;
+    wz.target = target;
+    if (!wz.run) wz.run = { s0: zoomNow(), sum: 0, n: 0 };
+    if (!wz.raf) {
+      wz.last = performance.now();
+      wz.raf = requestAnimationFrame(wzFrame);
+    }
+  }
+
+  window.addEventListener(
+    'wheel',
+    (e) => {
+      if (!e.isTrusted || !smoothOn || wz.bad || camRestoring || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (!location.pathname.includes('/interactive-map/')) return;
+      if (!(e.target instanceof Element) || !e.target.closest('#map-canvas-wrapper')) return;
+      const d = wheelPx(e);
+      if (!d) return;
+      if (!wz.k) {
+        // not measured yet: the site handles this input itself, we only watch its effect
+        if (!wz.cal) {
+          wz.cal = { s0: zoomNow(), sum: 0 };
+          setTimeout(finishCalibration, 400);
+        }
+        wz.cal.sum += d;
+        return;
+      }
+      e.preventDefault();
+      stop(e);
+      queueWheel(d, e.clientX, e.clientY, (e.composedPath && e.composedPath()[0]) || e.target);
+    },
+    { capture: true, passive: false }
+  );
 
   function makeSmoothIcon() {
     const svg = svgEl('svg', {
@@ -1435,7 +1024,8 @@
     const left0 = parseFloat(tip.style.left);
     const top0 = parseFloat(tip.style.top);
     if (!isFinite(left0) || !isFinite(top0) || !w1 || !h1) return;
-    const mk = document.querySelector('#poi-markers-overlay div.pointer-events-auto:hover > button');
+    const pr = pinRoot();
+    const mk = pr && pr.querySelector('button:hover');
     const mr = mk ? mk.getBoundingClientRect() : null;
     const below = !!mr && top0 >= mr.bottom - 6; // the site put it under the icon
 
@@ -1532,7 +1122,6 @@
   function sidebarTick() {
     ensureToggle();
     ensurePanelObserver();
-    ensureMergeObserver();
     ensureSmoothZoom();
     ensureTipObserver();
     if (!sidebarEnabled && location.pathname.includes('/interactive-map/')) hidePanelNow();
@@ -1588,7 +1177,7 @@
     if (!e.isTrusted) return;
     lastUserActionAt = performance.now();
     const t = e.target;
-    lastActionOnMarker = t instanceof Element && !!t.closest('div.pointer-events-auto');
+    lastActionOnMarker = t instanceof Element && !!t.closest('div.pointer-events-auto, #poi-markers-overlay');
   }
   for (const type of ['pointerdown', 'click', 'keydown']) window.addEventListener(type, noteUserAction, true);
 
@@ -1658,8 +1247,7 @@
 
   const FLOORS_KEY = 'efms:floors';
   const FLOOR_PANEL_SEL = '#map-v2-floor-panel';
-  const FLOOR_BTN_SEL = `${TOOLBAR_SEL} button[aria-label="Map Layers"]`;
-  const FADE_IDS = ['poi-markers-overlay', 'map-v2-floor-layer', 'zone-labels-layer'];
+  const FADE_IDS = ['tiles-layer', 'poi-markers-overlay', 'zone-labels-layer', 'map-v2-floor-layer'];
 
   let floors = []; // lowest floor first: { short, name, sub, count }
   let floorActive = -1; // index in floors of the floor the site shows
@@ -1680,24 +1268,45 @@
     /* ignore */
   }
 
-  const floorPanel = () => document.querySelector(FLOOR_PANEL_SEL);
-  const floorRows = (panel) => [...panel.querySelectorAll('div.overflow-y-auto > div > button[aria-pressed]')];
+  // The panel has a "Map style" block (Game map / Aerial view) above the floors.
+  const floorPanel = () =>
+    document.querySelector(FLOOR_PANEL_SEL) ||
+    [...document.querySelectorAll(`${PAGE_SEL} [role="dialog"], ${PAGE_SEL} aside`)].find((el) => /map\s*layers/i.test((el.textContent || '').slice(0, 80))) ||
+    null;
+  const isFloorRow = (b) => /^[+\-\u2212\u2013]?\d+[A-Za-z]/.test((b.textContent || '').trim());
+  const floorRows = (panel) => [...panel.querySelectorAll('button')].filter(isFloorRow);
+  const isOn = (b) => b.getAttribute('aria-pressed') === 'true' || b.getAttribute('aria-checked') === 'true' || b.getAttribute('aria-current') === 'true' || b.getAttribute('aria-selected') === 'true';
+
+  // the "Map style" tiles: not floors, not the close button, a picture and/or a name like "Game map"
+  function styleTiles(panel) {
+    return [...panel.querySelectorAll('button')].filter((b) => {
+      if (isFloorRow(b) || /close/i.test(b.getAttribute('aria-label') || '')) return false;
+      const t = (b.textContent || '').trim();
+      return t.length > 2 && (b.querySelector('img') || /map|view|aerial|satellite|style/i.test(t));
+    });
+  }
+  const styleOn = (b) => isOn(b) || !!b.querySelector('svg[class*="check"]');
 
   // reads the open panel; returns true if it held a floor list
   function readFloorPanel() {
     const panel = floorPanel();
     if (!panel) return false;
+    const tiles = styleTiles(panel);
+    if (tiles.length > 1) {
+      mapStyle = { names: tiles.map((b) => (b.textContent || '').trim()), active: tiles.findIndex(styleOn) };
+      renderStyleBtn();
+    }
     const rows = floorRows(panel);
     if (rows.length < 2) return false;
     const list = rows.map((b) => {
-      const sp = b.querySelectorAll(':scope > span');
+      const sp = b.querySelectorAll(':scope > *');
       const nameEl = sp[1];
       return {
         short: (sp[0] && sp[0].textContent.trim()) || '',
         name: (nameEl && nameEl.childNodes[0] && nameEl.childNodes[0].textContent.trim()) || '',
         sub: (nameEl && nameEl.querySelector('small') && nameEl.querySelector('small').textContent.trim()) || '',
         count: (sp[2] && sp[2].textContent.trim()) || '',
-        on: b.getAttribute('aria-pressed') === 'true',
+        on: isOn(b),
       };
     });
     list.reverse(); // the site lists the highest floor first
@@ -1724,7 +1333,7 @@
       let panel = floorPanel();
       let opened = false;
       if (!panel) {
-        const btn = document.querySelector(FLOOR_BTN_SEL);
+        const btn = layersBtn();
         if (!btn) return null;
         html.classList.add('efms-floor-hold');
         opened = true;
@@ -1735,7 +1344,7 @@
         return panel ? await fn(panel) : null;
       } finally {
         if (opened) {
-          const btn = document.querySelector(FLOOR_BTN_SEL);
+          const btn = layersBtn();
           if (floorPanel() && btn) btn.click();
           for (let i = 0; i < 60 && floorPanel(); i++) await sleep(16);
           html.classList.remove('efms-floor-hold');
@@ -1744,6 +1353,42 @@
     };
     floorLock = floorLock.then(job, job);
     return floorLock;
+  }
+
+  let styleBusy = false;
+  async function switchMapStyle() {
+    if (styleBusy) return;
+    styleBusy = true;
+    try {
+      const ok = await withFloorPanel(async (panel) => {
+        readFloorPanel();
+        const tiles = styleTiles(panel);
+        if (tiles.length < 2) return false;
+        const cur = tiles.findIndex(styleOn);
+        const want = (cur + 1) % tiles.length;
+        tiles[want].click();
+        for (let i = 0; i < 60; i++) {
+          await sleep(25);
+          const p = floorPanel();
+          if (!p) break;
+          const t = styleTiles(p);
+          if (t[want] && styleOn(t[want])) break;
+        }
+        await sleep(120);
+        readFloorPanel();
+        return true;
+      });
+      if (!ok) toast('Map view: could not find the map style buttons (see console)');
+    } catch (err) {
+      console.warn(LOG, 'map view switch failed', err);
+    } finally {
+      styleBusy = false;
+      renderStyleBtn();
+    }
+  }
+  function onStyleClick(e) {
+    e.stopPropagation();
+    switchMapStyle();
   }
 
   const probeFloors = () => {
@@ -1760,7 +1405,7 @@
       const rows = floorRows(panel);
       const at = rows.length - 1 - idx;
       if (!rows[at]) return false;
-      if (rows[at].getAttribute('aria-pressed') !== 'true') {
+      if (!isOn(rows[at])) {
         dimNow(); // the old floor is cut away at once; only the new one fades in
         rows[at].click();
       }
@@ -1769,7 +1414,7 @@
         const p = floorPanel();
         if (!p) break;
         const r = floorRows(p)[at];
-        if (r && r.getAttribute('aria-pressed') === 'true') break;
+        if (r && isOn(r)) break;
       }
       await sleep(40); // let the site draw the new floor
       fadeIn();
@@ -1780,7 +1425,7 @@
 
   // Map layers are dimmed with no transition (instantly), then released with a short one.
   let fadeTimer = 0;
-  const fadeTargets = () => FADE_IDS.map((id) => document.getElementById(id)).concat([sz.tilesEl && sz.tilesEl.ownerSVGElement]).filter(Boolean);
+  const fadeTargets = () => FADE_IDS.map((id) => document.getElementById(id)).concat([document.querySelector(`${MAP_BOX_SEL} > svg`)]).filter(Boolean);
   function dimNow() {
     clearTimeout(fadeTimer);
     const html = document.documentElement;
@@ -2088,12 +1733,9 @@
   let camStableAt = 0;
 
   function readView() {
-    const el = sz.tilesEl;
-    if (!el || !el.isConnected || !el.ownerSVGElement) return null;
-    const v = (sz.tiles && sz.tiles.t) || parseTilesEl(el);
-    const rect = el.ownerSVGElement.getBoundingClientRect();
-    if (!finite(v) || !rect.width || !rect.height) return null;
-    return { x: v.x, y: v.y, s: v.s, rect, svg: el.ownerSVGElement };
+    const v = getView();
+    if (!v || !v.rect.width || !v.rect.height) return null;
+    return { x: v.x, y: v.y, s: v.s, rect: v.rect, svg: v.box };
   }
 
   function loadCamera(path) {
@@ -2236,7 +1878,8 @@
     return !!v;
   }
 
-  async function restoreCamera(target) {
+  // force: go there even if the user has touched the map (used to come back after visiting markers)
+  async function restoreCamera(target, force) {
     camRestoring = true;
     snapSmooth();
     try {
@@ -2245,7 +1888,7 @@
       let dy = 100;
       const state = { way: 0 };
       const startScale = v && v.s;
-      for (let i = 0; i < 40 && v && !camTouched; i++) {
+      for (let i = 0; i < 40 && v && (force || !camTouched); i++) {
         const err = Math.log(target.s / v.s);
         if (Math.abs(err) < 0.01) break;
         const sent = err > 0 ? -dy : dy;
@@ -2272,7 +1915,7 @@
         toast('Camera: zoom could not be restored (see console)');
       }
       // 2) pan: drag until the saved point is back in the middle
-      await panUntil((w) => ({ x: w.rect.left + w.x + target.cx * w.s, y: w.rect.top + w.y + target.cy * w.s }), () => camTouched);
+      await panUntil((w) => ({ x: w.rect.left + w.x + target.cx * w.s, y: w.rect.top + w.y + target.cy * w.s }), () => !force && camTouched);
     } catch (err) {
       console.warn(LOG, 'camera restore failed', err);
     } finally {
@@ -2327,7 +1970,7 @@
 
   const MAP_SEL = '#map-canvas-wrapper, #poi-markers-overlay, #map-v2-floor-layer';
   const DRAG_MIN = 6; // px: shorter movements count as a click
-  let area = null; // { id, x, y, target, box }
+  let area = null; // { id, x, y, marker, box }
 
   function endArea() {
     if (area && area.box) area.box.remove();
@@ -2337,36 +1980,34 @@
   }
 
   function selectInRect(x1, y1, x2, y2) {
+    const host = pinHost();
+    const v = getView();
+    if (!host || !v) return;
+    const pr = host.getBoundingClientRect();
+    const inside = (x, y) => {
+      const cx = pr.left + x * v.s;
+      const cy = pr.top + y * v.s;
+      return cx >= x1 && cx <= x2 && cy >= y1 && cy <= y2;
+    };
     for (const m of markers()) {
-      if (m.wrap.classList.contains('opacity-25')) continue; // dimmed: another layer
-      // a merged marker is where its cluster is drawn
-      const shown = m.wrap.hasAttribute(MERGED_ATTR) ? m.wrap._efmsGroup : m.wrap;
-      const btn = shown && shown.firstElementChild;
-      if (!btn) continue;
-      const r = btn.getBoundingClientRect();
-      if (!r.width) continue;
-      const cx = r.left + r.width / 2;
-      const cy = r.top + r.height / 2;
-      if (cx >= x1 && cx <= x2 && cy >= y1 && cy <= y2) selected.add(m.key);
+      if (m.ghost) continue; // another floor, faded by the site
+      if (inside(m.x, m.y) && !isSel(m)) selected.set(m.key, selEntry(m));
     }
-    paint();
-    updateHud();
-  }
-
-  // Ctrl+click without dragging: toggle the marker, or all markers of a merged cluster
-  function clickSelect(target) {
-    const m = markerFrom(target);
-    if (m) return toggleSelect(m);
-    const group = target.closest(`.${MERGED_CLASS}`);
-    if (!group) return;
-    const members = memberMarkers(group);
-    const all = members.every((it) => selected.has(it.key));
-    for (const it of members) {
-      if (all) selected.delete(it.key);
-      else selected.add(it.key);
+    // groups of the site hide their members: say so, the user can zoom in
+    let groups = 0;
+    const root = pinRoot();
+    if (root) {
+      for (const b of root.querySelectorAll('button[aria-label]')) {
+        if (!GROUP_RE.test(b.getAttribute('aria-label') || '')) continue;
+        const l = parseFloat(b.style.left);
+        const t = parseFloat(b.style.top);
+        if (isFinite(l) && isFinite(t) && inside((l + (parseFloat(b.style.width) || 40) / 2) / v.s, (t + (parseFloat(b.style.height) || 40) / 2) / v.s)) groups++;
+      }
     }
-    paint();
+    startPaint();
+    paint(true);
     updateHud();
+    if (groups) toast(`${groups} group(s) of points in the area were skipped: zoom in to select the points inside`);
   }
 
   window.addEventListener(
@@ -2400,7 +2041,7 @@
       if (a.box) {
         selectInRect(Math.min(a.x, e.clientX), Math.min(a.y, e.clientY), Math.max(a.x, e.clientX), Math.max(a.y, e.clientY));
       } else {
-        clickSelect(a.target);
+        if (a.marker) toggleSelect(a.marker);
       }
     },
     true
@@ -2425,21 +2066,22 @@
       if (!e.isTrusted) return;
       if (menuEl && !menuEl.contains(e.target)) closeMenu();
 
-      const m = markerFrom(e.target);
+      const m = markerFromEvent(e);
 
       // Ctrl + LMB on the map: click or area selection, hidden from the site
+      // (not on a group of the site: Ctrl+click there still zooms in)
       if (
         e.button === 0 &&
         (e.ctrlKey || e.metaKey) &&
         location.pathname.includes('/interactive-map/') &&
         e.target instanceof Element &&
-        (m || e.target.closest(MAP_SEL))
+        (m || (!isGroupEvent(e) && e.target.closest(MAP_SEL)))
       ) {
         stop(e);
         e.preventDefault();
         swallowLeft = true;
         clearTimeout(swallowTimer);
-        area = { id: e.pointerId, x: e.clientX, y: e.clientY, target: e.target, box: null };
+        area = { id: e.pointerId, x: e.clientX, y: e.clientY, marker: m, box: null };
         return;
       }
 
@@ -2450,7 +2092,7 @@
       if (e.button === 0 && !sidebarEnabled) watchPanel();
 
       // RMB on a selected marker: stop the site from marking just this one
-      if (e.button === 2 && selected.has(m.key)) stop(e);
+      if (e.button === 2 && isSel(m)) stop(e);
     },
     true
   );
@@ -2467,8 +2109,8 @@
           return;
         }
         if (e.button === 2 && selected.size) {
-          const m = markerFrom(e.target);
-          if (m && selected.has(m.key)) stop(e);
+          const m = markerFromEvent(e);
+          if (m && isSel(m)) stop(e);
         }
       },
       true
@@ -2479,9 +2121,8 @@
     'contextmenu',
     (e) => {
       if (!e.isTrusted) return;
-      const m = markerFrom(e.target);
-      const group = e.target instanceof Element && e.target.closest(`.${MERGED_CLASS}[${SEL_ATTR}]`);
-      if (group || (m && selected.has(m.key))) {
+      const m = markerFromEvent(e);
+      if (m && isSel(m)) {
         stop(e);
         e.preventDefault();
         openMenu(e.clientX, e.clientY);

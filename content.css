@@ -71,11 +71,6 @@ html.efms-dock-hold #map-v2-dock {
   visibility: hidden !important;
 }
 
-/* Markers folded into a merged cluster (see "Merge nearby markers") */
-[data-efms-merged] {
-  display: none !important;
-}
-
 /* Details panel hidden by the side-panel toggle */
 [data-efms-hide] {
   display: none !important;
@@ -129,22 +124,9 @@ html.efms-nopanel #map-v2-controls {
   pointer-events: none;
 }
 
-/* Second button in the control column: merge level badge */
-.efms-level {
-  position: absolute;
-  right: 7px;
-  bottom: 6px;
-  font: 700 10px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
-  pointer-events: none;
-}
-
-.efms-toggle.efms-merge.efms-floating {
-  top: calc(50% + 56px);
-}
-
-/* Third button in the control column: smooth zoom (fallback position only) */
+/* Second button in the control column: smooth zoom (fallback position only) */
 .efms-toggle.efms-smooth-btn.efms-floating {
-  top: calc(50% + 112px);
+  top: calc(50% + 56px);
 }
 
 /* Hover card of a map icon: screenshot 50% bigger (256 -> 384 px wide, 144 -> 216 px high)
@@ -374,4 +356,20 @@ html.efms-bar-open .efms-hud {
 [data-efms-pill] {
   translate: var(--efms-pill-x, 0px) var(--efms-pill-y, 0px) !important;
   transition: translate 0.25s cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
+
+/* Selection rings: a canvas of ours over the site's marker layer */
+canvas.efms-hl {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 5;
+}
+
+/* The site's own "Map Layers" button: the floor slider and the map view button replace it
+   (it is still clicked by the extension to open the panel out of sight). */
+[data-efms-layers-btn] {
+  display: none !important;
 }
