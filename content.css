@@ -129,22 +129,92 @@ html.efms-nopanel #map-v2-controls {
   top: calc(50% + 56px);
 }
 
-/* Hover card of a map icon: screenshot 50% bigger (256 -> 384 px wide, 144 -> 216 px high)
-   and the top comment under it. Position offsets (--efms-dx / --efms-dy) come from content.js. */
-#map-v2-poi-hover-preview.efms-tip {
-  width: 384px !important;
+/* Hover card of a map icon: the screenshot is scaled by --efms-tip-scale (set from content.js;
+   1 = the site's own 256 x 144 px, default 1.5) and the top comment sits under it. Position
+   offsets (--efms-dx / --efms-dy) come from content.js as well. */
+#map-v2-poi-hover-preview.efms-tip,
+.efms-tip-ghost {
+  width: calc(256px * var(--efms-tip-scale, 1.5)) !important;
   translate: var(--efms-dx, 0px) var(--efms-dy, 0px);
+  transform-origin: var(--efms-tip-origin, 50% 100%);
 }
 
-#map-v2-poi-hover-preview.efms-tip > div:first-child {
-  height: 216px !important;
+#map-v2-poi-hover-preview.efms-tip > div:first-child,
+.efms-tip-ghost > div:first-child {
+  height: calc(144px * var(--efms-tip-scale, 1.5)) !important;
+}
+
+/* while the picture is loading: a shimmer instead of a black box; it fades in when it arrives */
+#map-v2-poi-hover-preview.efms-tip img {
+  transition: opacity 0.15s ease;
+}
+
+#map-v2-poi-hover-preview.efms-tip.efms-loading img {
+  opacity: 0 !important;
+}
+
+#map-v2-poi-hover-preview.efms-tip.efms-loading > div:first-child {
+  background-image: linear-gradient(110deg, rgba(255, 255, 255, 0) 30%, rgba(255, 255, 255, 0.09) 50%, rgba(255, 255, 255, 0) 70%);
+  background-size: 250% 100%;
+  animation: efms-shimmer 1.2s linear infinite;
+}
+
+@keyframes efms-shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -150% 0;
+  }
+}
+
+/* short fade + grow when the card appears; a copy of it fades out when the site removes it */
+#map-v2-poi-hover-preview.efms-tip {
+  animation: efms-tip-in 0.1s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.efms-tip-ghost {
+  pointer-events: none !important;
+  animation: efms-tip-out 0.14s ease-in forwards;
+}
+
+@keyframes efms-tip-in {
+  from {
+    opacity: 0;
+    scale: 0.95;
+  }
+  to {
+    opacity: 1;
+    scale: 1;
+  }
+}
+
+@keyframes efms-tip-out {
+  from {
+    opacity: 1;
+    scale: 1;
+  }
+  to {
+    opacity: 0;
+    scale: 0.94;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #map-v2-poi-hover-preview.efms-tip,
+  .efms-tip-ghost,
+  .efms-demo-icon,
+  .efms-demo-card,
+  #map-v2-poi-hover-preview.efms-tip.efms-loading > div:first-child {
+    animation: none !important;
+  }
 }
 
 .efms-tip-comment {
   padding: 8px 10px;
   border-top: 1px solid rgba(255, 255, 255, 0.07);
   color: #e4e4e7;
-  font-size: 12px;
+  font-size: clamp(9px, calc(8px * var(--efms-tip-scale, 1.5)), 14px);
   line-height: 1.45;
 }
 
@@ -372,4 +442,236 @@ canvas.efms-hl {
    (it is still clicked by the extension to open the panel out of sight). */
 [data-efms-layers-btn] {
   display: none !important;
+}
+
+/* Fallback position of the preview size button (only used when the site's control column is missing) */
+.efms-toggle.efms-tip-btn.efms-floating {
+  top: calc(50% + 112px);
+}
+
+/* ---- Icon preview size panel ---- */
+.efms-tipbox {
+  position: fixed;
+  z-index: 2147483000;
+  width: 264px;
+  box-sizing: border-box;
+  padding: 14px 16px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 16px;
+  background-color: #15160d !important;
+  background-image: linear-gradient(to bottom, #1b1c12, #121309) !important;
+  opacity: 1 !important;
+  filter: none !important;
+  box-shadow: 0 18px 44px -12px rgba(0, 0, 0, 0.9);
+  color: #fff;
+  font-family: inherit;
+  user-select: none;
+}
+
+.efms-tb-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 10px;
+  font-size: 14px;
+}
+
+.efms-tb-head output {
+  color: #fdfd1f;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.efms-tb-demo {
+  position: relative;
+  height: 130px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  background: #0c0d07;
+}
+
+.efms-tb-demo i {
+  position: absolute;
+  left: 12px;
+  top: 12px;
+  box-sizing: border-box;
+  border-radius: 4px;
+}
+
+.efms-tb-base {
+  border: 1px dashed rgba(255, 255, 255, 0.45);
+}
+
+.efms-tb-cur {
+  border: 2px solid #fdfd1f;
+  background: rgba(253, 253, 31, 0.1);
+  transition: width 0.12s, height 0.12s;
+}
+
+.efms-tb-range {
+  --efms-fill: 50%;
+  display: block;
+  width: 100%;
+  height: 22px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.efms-tb-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(to right, rgba(253, 253, 31, 0.6) var(--efms-fill), #27281d var(--efms-fill));
+}
+
+.efms-tb-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 18px;
+  height: 18px;
+  margin-top: -7px;
+  border: 0;
+  border-radius: 50%;
+  background: #fdfd1f;
+  box-shadow: 0 0 0 4px rgba(253, 253, 31, 0.16), 0 3px 8px rgba(0, 0, 0, 0.7);
+}
+
+.efms-tb-range::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: #27281d;
+}
+
+.efms-tb-range::-moz-range-progress {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(253, 253, 31, 0.6);
+}
+
+.efms-tb-range::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 50%;
+  background: #fdfd1f;
+}
+
+.efms-tb-range:focus-visible {
+  outline: none;
+}
+
+.efms-tb-range:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 5px rgba(253, 253, 31, 0.4);
+}
+
+.efms-tb-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 4px;
+  font-size: 11px;
+  color: #a1a1aa;
+}
+
+.efms-tb-foot button {
+  padding: 3px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+  background: transparent;
+  color: #fff;
+  font: inherit;
+  cursor: pointer;
+}
+
+.efms-tb-foot button:hover {
+  background: #27281d;
+}
+
+.efms-tb-note {
+  margin-top: 8px;
+  font-size: 11px;
+  color: #a1a1aa;
+}
+
+/* ---- sample icon + card shown in the middle of the map while the size panel is open ---- */
+.efms-demo-icon {
+  position: fixed;
+  z-index: 2147482990;
+  box-sizing: border-box;
+  width: 40px;
+  height: 40px;
+  border: 3px solid #fff;
+  border-radius: 50%;
+  background: #f59e0b;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+  animation: efms-demo-in 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.efms-demo-card {
+  position: fixed;
+  z-index: 2147482991;
+  box-sizing: border-box;
+  width: calc(256px * var(--efms-tip-scale, 1.5));
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 12px;
+  background: #16170e;
+  box-shadow: 0 18px 44px -12px rgba(0, 0, 0, 0.9);
+  color: #fff;
+  font-family: inherit;
+  pointer-events: none;
+  animation: efms-demo-in 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.efms-demo-shot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: calc(144px * var(--efms-tip-scale, 1.5));
+  background: linear-gradient(135deg, #25301f, #1a2330);
+  color: rgba(255, 255, 255, 0.35);
+}
+
+.efms-demo-likes {
+  padding: 8px 10px;
+  font-size: 12px;
+  color: #d4d4d8;
+}
+
+.efms-demo-likes span {
+  color: #ef4444;
+}
+
+.efms-demo-likes b {
+  margin-left: 4px;
+  font-weight: 600;
+  color: #fff;
+}
+
+.efms-demo-out {
+  animation: efms-demo-out 0.18s ease-in forwards !important;
+}
+
+@keyframes efms-demo-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes efms-demo-out {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
 }

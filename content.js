@@ -683,6 +683,7 @@
   // The site is a React SPA and may re-render the column: keep re-attaching.
   let smoothBtn = null;
   let styleBtn = null;
+  let tipBtn = null;
   let mapStyle = { names: [], active: -1 }; // the site's "Map style" tiles (Game map / Aerial view)
 
   function makeStyleIcon() {
@@ -723,9 +724,10 @@
     null;
 
   function ensureToggle() {
-    const buttons = () => [toggleBtn, smoothBtn].filter(Boolean);
+    const buttons = () => [toggleBtn, smoothBtn, tipBtn].filter(Boolean);
     if (!location.pathname.includes('/interactive-map/')) {
       for (const b of [...buttons(), styleBtn]) if (b && b.isConnected) b.remove();
+      closeTipBox();
       return;
     }
     if (!toggleBtn) {
@@ -744,6 +746,14 @@
       smoothBtn.addEventListener('click', onSmoothClick);
       renderSmoothBtn();
     }
+    if (!tipBtn) {
+      tipBtn = document.createElement('button');
+      tipBtn.type = 'button';
+      tipBtn.className = `efms-toggle efms-tip-btn ${TOGGLE_CLASS}`;
+      tipBtn.appendChild(makeTipIcon());
+      tipBtn.addEventListener('click', onTipClick);
+      renderTipBtn();
+    }
     if (!styleBtn) {
       styleBtn = document.createElement('button');
       styleBtn.type = 'button';
@@ -755,9 +765,10 @@
     const toolbar = document.querySelector(TOOLBAR_SEL);
     if (toolbar) {
       for (const b of [...buttons(), styleBtn]) b.classList.remove('efms-floating');
-      if (toolbar.lastElementChild !== smoothBtn || smoothBtn.previousElementSibling !== toggleBtn) {
+      if (toolbar.lastElementChild !== tipBtn || tipBtn.previousElementSibling !== smoothBtn || smoothBtn.previousElementSibling !== toggleBtn) {
         toolbar.appendChild(toggleBtn);
         toolbar.appendChild(smoothBtn);
+        toolbar.appendChild(tipBtn);
       }
       // the site's own "Map Layers" button is hidden (the floor slider does its job);
       // the map view button takes its place
@@ -1050,6 +1061,22 @@
     else if (L + w1 > vw - M) dx -= L + w1 - (vw - M);
     setVar(tip, '--efms-dx', dx);
     setVar(tip, '--efms-dy', dy);
+    // the card grows out of the edge that touches the icon
+    const origin = below ? '50% 0%' : '50% 100%';
+    if (tip.style.getPropertyValue('--efms-tip-origin') !== origin) tip.style.setProperty('--efms-tip-origin', origin);
+  }
+
+  const reducedMotion = () => !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+  // The site removes the card the moment the cursor leaves the icon. A copy of it fades out in its place.
+  function ghostTip(node, page) {
+    if (reducedMotion()) return;
+    const g = node.cloneNode(true);
+    g.removeAttribute('id'); // the real card is found by its id: the copy must not be
+    g.classList.add('efms-tip-ghost');
+    g.setAttribute('aria-hidden', 'true');
+    page.appendChild(g);
+    setTimeout(() => g.remove(), 220);
   }
 
   function enhanceTip() {
@@ -1066,6 +1093,23 @@
       st = tip._efms = { w0: r.width, h0: r.height, comment: null, text: null };
       tip.classList.add('efms-tip');
     }
+
+    // Load the picture at once and with high priority: if the site marks it lazy, the browser
+    // waits until it has laid the new card out before it even asks for the file.
+    if (!img._efmsEager) {
+      img._efmsEager = true;
+      try {
+        if (img.loading !== 'eager') img.loading = 'eager';
+        img.fetchPriority = 'high';
+      } catch (_) {
+        /* older browser: leave it */
+      }
+      const done = () => tip.classList.remove('efms-loading');
+      img.addEventListener('load', done);
+      img.addEventListener('error', done);
+    }
+    // a light shimmer instead of a black box until the picture is there
+    tip.classList.toggle('efms-loading', !(img.complete && img.naturalWidth > 0));
 
     const src = img.getAttribute('src') || '';
     const raw = shotComments.has(src) ? shotComments.get(src) : shotComments.get(shotName(src));
@@ -1110,7 +1154,10 @@
       tipPage = page;
       if (page) {
         tipMO = new MutationObserver((records) => {
-          for (const r of records) for (const n of r.addedNodes) if (n.id === TIP_ID) bindTip(n);
+          for (const r of records) {
+            for (const n of r.addedNodes) if (n.id === TIP_ID) bindTip(n);
+            for (const n of r.removedNodes) if (n.id === TIP_ID && n._efms && !document.getElementById(TIP_ID)) ghostTip(n, page);
+          }
         });
         tipMO.observe(page, { childList: true });
       }
@@ -1119,14 +1166,224 @@
     if (tip && !tip._efms) bindTip(tip);
   }
 
+  /* ---- hover card size: a button with a slider ---- */
+  /* 100% is the size the site gives the card (256 x 144 picture); the default is 150%. */
+
+  const TIP_SCALE_KEY = 'efms:tip-scale';
+  const TIP_MIN = 50;
+  const TIP_MAX = 300;
+  const TIP_DEFAULT = 150;
+  let tipScale = TIP_DEFAULT;
+  try {
+    const v = parseInt(localStorage.getItem(TIP_SCALE_KEY), 10);
+    if (v >= TIP_MIN && v <= TIP_MAX) tipScale = v;
+  } catch (_) {
+    /* keep default */
+  }
+  let tipBox = null;
+  let demo = null; // { icon, card } a sample icon with a sample card, shown while the panel is open
+
+  function applyTipScale() {
+    document.documentElement.style.setProperty('--efms-tip-scale', String(tipScale / 100));
+    const tip = document.getElementById(TIP_ID);
+    if (tip && tip._efms) enhanceTip(); // a card on screen follows the slider
+  }
+
+  function makeTipIcon() {
+    const svg = svgEl('svg', {
+      class: 'lucide lucide-image h-5 w-5',
+      xmlns: SVG_NS,
+      width: '24',
+      height: '24',
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '2',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+    });
+    svg.appendChild(svgEl('rect', { width: '18', height: '18', x: '3', y: '3', rx: '2', ry: '2' }));
+    svg.appendChild(svgEl('circle', { cx: '9', cy: '9', r: '2' }));
+    svg.appendChild(svgEl('path', { d: 'm21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21' }));
+    return svg;
+  }
+
+  function renderTipBtn() {
+    if (!tipBtn) return;
+    const label = `Icon preview size: ${tipScale}%`;
+    tipBtn.setAttribute('aria-pressed', String(!!tipBox));
+    tipBtn.setAttribute('aria-label', label);
+    tipBtn.title = label;
+  }
+
+  function closeTipBox() {
+    if (tipBox) {
+      tipBox.remove();
+      tipBox = null;
+    }
+    removeDemo();
+    renderTipBtn();
+  }
+
+  /* A sample icon with a sample card in the middle of the map, so that the size can be judged
+     while the slider moves. The card is placed above the icon like the site does it (or below,
+     or moved in when there is no room) and kept clear of the panel. */
+  function showDemo() {
+    removeDemo(true);
+    const icon = document.createElement('i');
+    icon.className = 'efms-demo-icon';
+    const card = document.createElement('div');
+    card.className = 'efms-demo-card';
+    card.innerHTML =
+      '<div class="efms-demo-shot"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg></div>' +
+      '<div class="efms-demo-likes"><span>\u2665</span> 4 <b>Top player screenshot</b></div>' +
+      '<div class="efms-tip-comment"><span>Sample comment: this is how the top comment looks under the screenshot.</span></div>';
+    for (const el of [icon, card]) {
+      el.setAttribute('aria-hidden', 'true');
+      document.body.appendChild(el);
+    }
+    demo = { icon, card };
+    placeDemo();
+  }
+
+  function removeDemo(now) {
+    if (!demo) return;
+    const { icon, card } = demo;
+    demo = null;
+    if (now || reducedMotion()) {
+      icon.remove();
+      card.remove();
+      return;
+    }
+    icon.classList.add('efms-demo-out');
+    card.classList.add('efms-demo-out');
+    setTimeout(() => {
+      icon.remove();
+      card.remove();
+    }, 200);
+  }
+
+  function placeDemo() {
+    if (!demo || !tipBox) return;
+    const { icon, card } = demo;
+    const wrap = document.getElementById('map-canvas-wrapper');
+    const wr = (wrap || document.body).getBoundingClientRect();
+    const w = card.offsetWidth;
+    const h = card.offsetHeight;
+    const M = 8;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const limitRight = tipBox.getBoundingClientRect().left - 12; // stay clear of the panel
+    let cx = wr.left + wr.width / 2;
+    const cy = Math.min(vh - 40, wr.top + wr.height / 2);
+    // keep the icon under the card's middle
+    const lo = M + w / 2;
+    const hi = Math.min(vw - M, limitRight) - w / 2;
+    cx = hi >= lo ? Math.max(lo, Math.min(hi, cx)) : (M + Math.min(vw - M, limitRight)) / 2;
+    let top = cy - 20 - 10 - h; // above the icon
+    if (top < M) {
+      top = cy + 20 + 10; // no room above: under it
+      if (top + h > vh - M) top = Math.max(M, vh - M - h);
+    }
+    icon.style.left = `${Math.round(cx - 20)}px`;
+    icon.style.top = `${Math.round(cy - 20)}px`;
+    card.style.left = `${Math.round(cx - w / 2)}px`;
+    card.style.top = `${Math.round(top)}px`;
+  }
+
+  function placeTipBox() {
+    if (!tipBox || !tipBtn) return;
+    const r = tipBtn.getBoundingClientRect();
+    const w = tipBox.offsetWidth;
+    const h = tipBox.offsetHeight;
+    const left = Math.max(8, r.left - w - 12);
+    const top = Math.max(8, Math.min(window.innerHeight - h - 8, r.top + r.height / 2 - h / 2));
+    tipBox.style.left = `${left}px`;
+    tipBox.style.top = `${top}px`;
+  }
+
+  function openTipBox() {
+    closeTipBox();
+    const box = document.createElement('div');
+    box.className = 'efms-tipbox';
+    box.setAttribute('role', 'group'); // not "dialog": the site styles dialogs
+    box.setAttribute('aria-label', 'Icon preview size');
+    box.innerHTML =
+      '<div class="efms-tb-head"><b>Icon preview size</b><output></output></div>' +
+      '<div class="efms-tb-demo"><i class="efms-tb-base"></i><i class="efms-tb-cur"></i></div>' +
+      `<input class="efms-tb-range" type="range" min="${TIP_MIN}" max="${TIP_MAX}" step="5" aria-label="Icon preview size, percent">` +
+      '<div class="efms-tb-foot"><span>' + TIP_MIN + '%</span><button type="button">Reset to ' + TIP_DEFAULT + '%</button><span>' + TIP_MAX + '%</span></div>' +
+      '<div class="efms-tb-note">100% is the size the site uses.</div>';
+    document.body.appendChild(box);
+    tipBox = box;
+    showDemo();
+    const range = box.querySelector('input');
+    const out = box.querySelector('output');
+    const cur = box.querySelector('.efms-tb-cur');
+    const base = box.querySelector('.efms-tb-base');
+    // the demo field is sized so that the biggest card (300%) just fits into it
+    const demo = box.querySelector('.efms-tb-demo');
+    const K = Math.max(0.1, demo.clientWidth - 24) / (256 * (TIP_MAX / 100));
+    demo.style.height = `${Math.ceil(144 * (TIP_MAX / 100) * K) + 24}px`;
+    base.style.width = `${256 * K}px`;
+    base.style.height = `${144 * K}px`;
+    const show = () => {
+      range.value = String(tipScale);
+      out.textContent = `${tipScale}%`;
+      cur.style.width = `${256 * (tipScale / 100) * K}px`;
+      cur.style.height = `${144 * (tipScale / 100) * K}px`;
+      range.style.setProperty('--efms-fill', `${((tipScale - TIP_MIN) / (TIP_MAX - TIP_MIN)) * 100}%`);
+      renderTipBtn();
+    };
+    const set = (v) => {
+      tipScale = Math.max(TIP_MIN, Math.min(TIP_MAX, Math.round(v)));
+      try {
+        localStorage.setItem(TIP_SCALE_KEY, String(tipScale));
+      } catch (_) {
+        /* ignore */
+      }
+      applyTipScale();
+      show();
+      placeDemo();
+    };
+    range.addEventListener('input', () => set(parseFloat(range.value)));
+    box.querySelector('.efms-tb-foot button').addEventListener('click', () => set(TIP_DEFAULT));
+    show();
+    placeTipBox();
+  }
+
+  function onTipClick(e) {
+    e.stopPropagation();
+    if (tipBox) closeTipBox();
+    else openTipBox();
+  }
+
+  window.addEventListener(
+    'pointerdown',
+    (e) => {
+      if (tipBox && !tipBox.contains(e.target) && !(tipBtn && tipBtn.contains(e.target))) closeTipBox();
+    },
+    true
+  );
+  window.addEventListener('keydown', (e) => e.key === 'Escape' && tipBox && closeTipBox(), true);
+  window.addEventListener('resize', () => {
+    placeTipBox();
+    placeDemo();
+  });
+
   function sidebarTick() {
     ensureToggle();
     ensurePanelObserver();
     ensureSmoothZoom();
     ensureTipObserver();
+    if (tipBox) {
+      placeTipBox();
+      placeDemo();
+    }
     if (!sidebarEnabled && location.pathname.includes('/interactive-map/')) hidePanelNow();
   }
 
+  applyTipScale();
   applySidebarMode();
   sidebarTick();
   setInterval(sidebarTick, 400);
