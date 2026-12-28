@@ -45,6 +45,9 @@ https://github.com/user-attachments/assets/48c67c2a-8eaa-4cea-8fe4-cefe2ba419ec
   
 https://github.com/user-attachments/assets/b20a8632-e3d5-4dc5-9c10-f1bcf5f792f5
 
+- Added in 2.13.0: **Adjustable preview size**. A new icon has been added to the right-side menu, opening the preview settings where you can customize the preview size to your liking. And some minor visual improvements.
+
+https://github.com/user-attachments/assets/12d97e1b-3ceb-4e36-8dc7-89dc27b21a40
 
 
 
