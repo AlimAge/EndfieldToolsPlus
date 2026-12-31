@@ -675,3 +675,38 @@ canvas.efms-hl {
     transform: translateY(6px) scale(0.97);
   }
 }
+
+/* Camera fly-in after a reload: hidden while zooming out, then fades in */
+#map-canvas-wrapper {
+  transition: opacity 0.2s ease;
+}
+
+html.efms-cam-hold #map-canvas-wrapper {
+  opacity: 0 !important;
+  transition: none;
+}
+
+/* Icons appear as a ripple from the middle of the map */
+canvas#map-pins.efms-pins-in {
+  animation: efms-pins-in 1.1s ease-in-out 0.15s backwards;
+}
+
+@keyframes efms-pins-in {
+  from {
+    opacity: 0;
+    clip-path: circle(0% at 50% 50%);
+  }
+  to {
+    opacity: 1;
+    clip-path: circle(75% at 50% 50%);
+  }
+}
+
+html.efms-cam-hold #map-still {
+  visibility: hidden !important;
+}
+
+/* see hideShrunk() in content.js */
+canvas[data-efms-shrunk] {
+  opacity: 0 !important;
+}

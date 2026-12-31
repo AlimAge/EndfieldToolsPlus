@@ -59,16 +59,42 @@
     }
   }
 
-  /* The map view = the transform of the <svg> in the map container: translate3d(x, y) scale(s). */
-  function getView() {
-    const box = document.querySelector(MAP_BOX_SEL);
-    const svg = box && box.querySelector(':scope > svg');
+  /* The map view (screen = map * s + x/y, relative to the map container).
+     The site has two renderers:
+     - <svg> in the map container: translate3d(x, y) scale(s);
+     - no <svg> (Valley IV and others): x/y are the transform of #map-pin-buttons, the zoom is
+       <canvas id="map-pins" data-zoom="..."> (rounded to 4 decimals). */
+  const RE_SHIFT = new RegExp(`translate(?:3d)?\\(\\s*${NUMRE}(?:px)?\\s*,\\s*${NUMRE}(?:px)?`, 'i');
+  const RE_SCALE = new RegExp(`scale\\(\\s*${NUMRE}`, 'i');
+
+  function svgView(box) {
+    const svg = box.querySelector(':scope > svg');
     if (!svg) return null;
     const st = svg.getAttribute('style') || '';
     const m = RE_VIEW3D.exec(st) || RE_VIEW2D.exec(svg.getAttribute('transform') || '') || RE_VIEW2D.exec(st);
-    if (!m || !(+m[3] > 0)) return null;
-    return { x: +m[1], y: +m[2], s: +m[3], box, rect: box.getBoundingClientRect() };
+    return m && { x: +m[1], y: +m[2], s: +m[3] };
   }
+
+  function canvasView() {
+    const host = pinHost();
+    const pins = document.getElementById('map-pins');
+    if (!host || !pins) return null;
+    const m = RE_SHIFT.exec(host.style.transform);
+    const k = RE_SCALE.exec(pins.style.transform); // canvas stretched until the next redraw
+    return m && { x: +m[1], y: +m[2], s: parseFloat(pins.dataset.zoom) * (k ? +k[1] : 1), rounded: true };
+  }
+
+  function getView() {
+    const box = document.querySelector(MAP_BOX_SEL);
+    if (!box) return null;
+    const v = svgView(box) || canvasView();
+    if (!v || !(v.s > 0)) return null;
+    return { ...v, box, rect: box.getBoundingClientRect() };
+  }
+
+  // how far apart two readings of one marker may be: the rounded zoom shifts far coordinates
+  const near = (a, b, s) => Math.abs(a - b) <= 2 + (Math.abs(a) * 0.0001) / s;
+  const samePin = (m, e) => m.kl === e.l && near(m.x, e.x, m.s) && near(m.y, e.y, m.s);
 
   function asMarker(btn, s) {
     const label = btn.getAttribute('aria-label') || '';
@@ -81,7 +107,7 @@
     const x = (l + w / 2) / s;
     const y = (t + h / 2) / s;
     const kl = keyLabel(btn);
-    return { btn, label, kl, x, y, key: `${Math.round(x)}|${Math.round(y)}|${kl}`, ghost: GHOST_RE.test(label) };
+    return { btn, label, kl, x, y, s, key: `${Math.round(x)}|${Math.round(y)}|${kl}`, ghost: GHOST_RE.test(label) };
   }
 
   function* markers() {
@@ -127,10 +153,10 @@
     }
     return idx;
   }
-  const lookup = (idx, e) => (idx.get(e.l) || []).find((m) => Math.abs(m.x - e.x) <= 2 && Math.abs(m.y - e.y) <= 2) || null;
+  const lookup = (idx, e) => (idx.get(e.l) || []).find((m) => samePin(m, e)) || null;
   function findEntry(e) {
     for (const m of markers()) {
-      if (m.kl === e.l && Math.abs(m.x - e.x) <= 2 && Math.abs(m.y - e.y) <= 2) return m;
+      if (samePin(m, e)) return m;
     }
     return null;
   }
@@ -144,14 +170,7 @@
 
   // key of a selected marker, tolerant to rounding differences between zoom levels
   function selKey(m) {
-    const bx = Math.round(m.x);
-    const by = Math.round(m.y);
-    for (let dx = -1; dx <= 1; dx++) {
-      for (let dy = -1; dy <= 1; dy++) {
-        const k = `${bx + dx}|${by + dy}|${m.kl}`;
-        if (selected.has(k)) return k;
-      }
-    }
+    for (const [k, e] of selected) if (samePin(m, e)) return k;
     return null;
   }
   const isSel = (m) => !!selKey(m);
@@ -1572,6 +1591,7 @@
     const changed = JSON.stringify(next.map((f) => f.short + f.name)) !== JSON.stringify(floors.map((f) => f.short + f.name));
     floors = next;
     floorActive = act;
+    rememberFloor();
     if (changed) {
       try {
         localStorage.setItem(FLOORS_KEY, JSON.stringify(floors));
@@ -1950,6 +1970,101 @@
   document.addEventListener('mouseleave', () => !barDrag && showBar(false));
   window.addEventListener('resize', () => bar && placeBar());
 
+  /* ---- remember the floor per map ---- */
+  const FLOOR_KEY = 'efms:floor:';
+  let floorDone = ''; // map whose saved floor has been dealt with: only then is saving allowed
+  let floorJob = null;
+  let pillText = '';
+
+  function rememberFloor() {
+    if (floorDone !== location.pathname || floorActive < 0 || !floors[floorActive]) return;
+    try {
+      localStorage.setItem(FLOOR_KEY + floorDone, floors[floorActive].short);
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  // interiors are opened by the "Interior" icons on the map; the open one has a filled button
+  const INTERIOR_KEY = 'efms:interior:';
+  const interiors = () => [...document.querySelectorAll('g[id^="sublevel-btn-"]')];
+  const isOpen = (g) => !!g.querySelector(':scope > g > rect[fill="#fdfd1f" i]');
+
+  const stored = (key) => {
+    try {
+      return localStorage.getItem(key);
+    } catch (_) {
+      return null;
+    }
+  };
+
+  function rememberInterior() {
+    const all = interiors();
+    if (floorDone !== location.pathname || !all.length) return;
+    const open = all.find(isOpen);
+    try {
+      if (open) localStorage.setItem(INTERIOR_KEY + floorDone, open.id);
+      else localStorage.removeItem(INTERIOR_KEY + floorDone);
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  async function openInterior(path) {
+    const id = stored(INTERIOR_KEY + path);
+    if (!id) return;
+    let g = null;
+    for (let i = 0; i < 40 && !(g = document.getElementById(id)) && location.pathname === path; i++) await sleep(100);
+    if (!g || isOpen(g) || !g.firstElementChild || location.pathname !== path) return;
+    g.firstElementChild.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+    await sleep(150);
+  }
+
+  function restoreFloor(path) {
+    if (floorDone === path) return Promise.resolve();
+    if (floorJob && floorJob.path === path) return floorJob.done;
+    const done = (async () => {
+      let want = null;
+      try {
+        want = localStorage.getItem(FLOOR_KEY + path);
+      } catch (_) {
+        /* ignore */
+      }
+      // the layers button may not be there yet
+      let read = null;
+      for (let i = 0; i < 20 && read === null && location.pathname === path; i++) {
+        read = await probeFloors();
+        if (read === null) await sleep(100);
+      }
+      const idx = floors.findIndex((f) => f.short === want);
+      // not if the user is already choosing a floor
+      if (read && idx >= 0 && idx !== floorActive && floorWant < 0 && location.pathname === path) await applyFloor(idx);
+      await openInterior(path);
+      if (location.pathname === path) floorDone = path;
+    })().catch((err) => console.warn(LOG, 'floor restore failed', err))
+      .finally(() => {
+        floorJob = null;
+        syncBar();
+      });
+    floorJob = { path, done };
+    return done;
+  }
+
+  document.addEventListener(
+    'click',
+    (e) => {
+      const b = e.isTrusted && e.target.closest && e.target.closest('button, a, [role="button"]');
+      if (!b || !/back to (the )?(main map|surface)/i.test(`${b.textContent} ${b.getAttribute('aria-label') || ''}`)) return;
+      try {
+        localStorage.removeItem(FLOOR_KEY + location.pathname); // back to the default floor
+      } catch (_) {
+        /* ignore */
+      }
+      setTimeout(probeFloors, 700); // let the slider catch up
+    },
+    true
+  );
+
   let floorProbed = '';
   function floorTick() {
     const onMap = location.pathname.includes('/interactive-map/') && document.querySelector(TOOLBAR_SEL) && document.getElementById('map-canvas-wrapper');
@@ -1961,13 +2076,22 @@
         document.documentElement.classList.remove('efms-bar-open');
       }
       floorProbed = '';
+      floorDone = '';
       return;
     }
     if (floorProbed !== location.pathname && !floorBusy) {
       floorProbed = location.pathname;
-      probeFloors(); // learn the floors and which one is active
+      restoreFloor(location.pathname); // learns the floors and goes to the saved one
+    }
+    // the floor can also be changed by the site itself ("Back to surface")
+    const back = [...document.querySelectorAll('button')].find((b) => /back to (the )?(main map|surface)/i.test(`${b.getAttribute('aria-label') || ''} ${b.textContent}`));
+    const text = back && back.parentElement ? back.parentElement.textContent : '';
+    if (text !== pillText && floorDone === location.pathname && !floorBusy) {
+      pillText = text;
+      probeFloors();
     }
     if (floorPanel()) readFloorPanel();
+    rememberInterior();
     if (!bar && floors.length > 1) buildBar();
     if (bar) placeBar();
     syncBar();
@@ -1988,11 +2112,12 @@
   let camSince = 0;
   let camLast = '';
   let camStableAt = 0;
+  let camSavedAt = 0;
 
   function readView() {
     const v = getView();
     if (!v || !v.rect.width || !v.rect.height) return null;
-    return { x: v.x, y: v.y, s: v.s, rect: v.rect, svg: v.box };
+    return { x: v.x, y: v.y, s: v.s, rect: v.rect, svg: v.box, rounded: v.rounded };
   }
 
   function loadCamera(path) {
@@ -2180,6 +2305,257 @@
     }
   }
 
+  /* ---- fly to the saved view after a page load ----
+     The map is hidden, zoomed all the way out, shown, and then zoomed in by one
+     smooth move. All wheel events point at the one screen point that stays still
+     between the current and the saved view, so zooming alone also does the panning. */
+  const ink = document.createElement('canvas');
+  ink.width = ink.height = 48;
+  const inkCtx = ink.getContext('2d', { willReadFrequently: true });
+  let pinsRun = 0;
+
+  function hasInk(c) {
+    try {
+      inkCtx.clearRect(0, 0, 48, 48);
+      inkCtx.drawImage(c, 0, 0, 48, 48);
+      return inkCtx.getImageData(0, 0, 48, 48).data.some((n, i) => i % 4 === 3 && n > 0);
+    } catch (_) {
+      return +c.dataset.pins > 0;
+    }
+  }
+
+  // once per map load: wait for the first drawn icons on a visible map
+  function watchPins() {
+    const run = ++pinsRun;
+    const end = performance.now() + 20000;
+    const step = () => {
+      if (run !== pinsRun || performance.now() > end) return;
+      const c = document.getElementById('map-pins');
+      if (c && c.width && !document.documentElement.classList.contains(CAM_HOLD) && hasInk(c)) {
+        c.classList.add('efms-pins-in');
+        setTimeout(() => c.classList.remove('efms-pins-in'), 1400);
+      } else requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+
+  /* The site does not redraw its sharp map layer at once when the zoom changes: it shrinks
+     the old picture meanwhile, which shows as a second, smaller map on top of the whole one.
+     While the camera is being restored, that layer is hidden whenever it is shrunk. */
+  const TILE_SEL = '#tiles-layer canvas, #floor-tiles-layer canvas';
+  function hideShrunk(c) {
+    const k = RE_SCALE.exec(c.style.transform);
+    c.toggleAttribute('data-efms-shrunk', (camRestoring || !!camSaved) && !!k && +k[1] < 0.99);
+  }
+  new MutationObserver((records) => {
+    for (const r of records) if (r.target.tagName === 'CANVAS' && r.target.matches(TILE_SEL)) hideShrunk(r.target);
+  }).observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ['style'] });
+
+  const CAM_FLY_MS = 1100; // length of the fly-in
+  const CAM_HOLD = 'efms-cam-hold';
+  const WHEEL_KEY = 'efms:wheel';
+  let camFirstLoad = true;
+
+  const frame = () => new Promise((r) => requestAnimationFrame(r));
+  const reveal = () => {
+    const html = document.documentElement;
+    if (!html.classList.contains(CAM_HOLD)) return;
+    html.classList.remove(CAM_HOLD);
+  };
+  const ease = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+
+  function wheelAt(el, x, y, deltaY) {
+    el.dispatchEvent(
+      new WheelEvent('wheel', { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, deltaY, deltaMode: 0 })
+    );
+  }
+
+  const offset = (v, t) => ({
+    x: v.rect.width / 2 - t.cx * v.s - v.x,
+    y: v.rect.height / 2 - t.cy * v.s - v.y,
+  });
+
+  // one smooth drag for whatever the zoom could not cover
+  async function glide(target, cancelled) {
+    const v = readView();
+    if (!v) return;
+    const gap = offset(v, target);
+    const dist = Math.hypot(gap.x, gap.y);
+    if (dist < 3 || dist > Math.max(v.rect.width, v.rect.height)) return; // too far: panUntil handles it
+    const x0 = v.rect.left + v.rect.width / 2 - gap.x / 2;
+    const y0 = v.rect.top + v.rect.height / 2 - gap.y / 2;
+    const fire = (phase, k, buttons) => {
+      const init = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x0 + gap.x * k, clientY: y0 + gap.y * k, button: 0, buttons };
+      v.svg.dispatchEvent(
+        panKind === 'pointer'
+          ? new PointerEvent(`pointer${phase}`, { ...init, pointerId: 1, pointerType: 'mouse', isPrimary: true })
+          : new MouseEvent(`mouse${phase}`, init)
+      );
+    };
+    const before = viewSig();
+    fire('down', 0, 1);
+    const start = performance.now();
+    let t = 0;
+    while (t < 1 && !cancelled()) {
+      await frame();
+      t = Math.min(1, (performance.now() - start) / 300);
+      fire('move', ease(t), 1);
+    }
+    await sleep(100); // stand still before release, so there is no fling
+    fire('move', ease(t), 1);
+    fire('up', ease(t), 0);
+    await settle(before);
+  }
+
+  // wait for the site to apply what we sent: some maps update their numbers only after the wheel stops
+  async function settle(before) {
+    const start = performance.now();
+    let last = viewSig();
+    let since = start;
+    while (performance.now() - start < 2000) {
+      await frame();
+      const now = performance.now();
+      const sig = viewSig();
+      if (sig !== last) {
+        last = sig;
+        since = now;
+      } else if (now - since >= 300 && (sig !== before || now - start >= 700)) break;
+    }
+    return readView();
+  }
+
+  /* The flight itself does not read the map: it sends a known amount of wheel along the
+     schedule, all at the one screen point that stays still between the start and the target.
+     Returns the total deltaY sent. */
+  async function zoomRun(el, v, target, k, ms, cancelled) {
+    const total = Math.log(target.s / v.s);
+    const x1 = v.rect.width / 2 - target.cx * target.s;
+    const y1 = v.rect.height / 2 - target.cy * target.s;
+    const clamp = (n, size) => Math.max(-size, Math.min(2 * size, n));
+    const px = v.rect.left + clamp((target.s * v.x - v.s * x1) / (target.s - v.s), v.rect.width);
+    const py = v.rect.top + clamp((target.s * v.y - v.s * y1) / (target.s - v.s), v.rect.height);
+    const all = -total / k;
+    let sent = 0;
+    const start = performance.now();
+    while (!cancelled() && Math.abs(all - sent) > 0.5) {
+      await frame();
+      const t = Math.min(1, (performance.now() - start) / ms);
+      const delta = Math.max(-150, Math.min(150, all * ease(t) - sent));
+      if (!delta) continue;
+      wheelAt(el, px, py, delta);
+      sent += delta;
+    }
+    return sent;
+  }
+
+  // the site redraws its sharp map layer late: wait until it covers the whole screen again
+  async function redrawn() {
+    const c = document.querySelector('#tiles-layer canvas');
+    const box = document.querySelector(MAP_BOX_SEL);
+    if (!c || !box) return;
+    const end = performance.now() + 2000;
+    while (performance.now() < end) {
+      const a = c.getBoundingClientRect();
+      const b = box.getBoundingClientRect();
+      if (a.left <= b.left + 1 && a.top <= b.top + 1 && a.right >= b.right - 1 && a.bottom >= b.bottom - 1 && !(+c.dataset.missing > 0)) break;
+      await frame();
+    }
+    await frame();
+    await frame();
+  }
+
+  // returns false if this map does not zoom the way we expect
+  async function flyTo(target, cancelled) {
+    let v = readView();
+    if (!v) return false;
+    const under = document.elementFromPoint(v.rect.left + v.rect.width / 2, v.rect.top + v.rect.height / 2);
+    const el = under && under.closest('#map-canvas-wrapper') ? under : v.svg;
+    const mid = (w) => [w.rect.left + w.rect.width / 2, w.rect.top + w.rect.height / 2];
+
+    // 1) all the way out, while the map is still hidden
+    let before = viewSig();
+    for (let i = 0; i < 16 && !cancelled(); i++) {
+      wheelAt(el, ...mid(v), 600);
+      await frame();
+    }
+    v = await settle(before);
+    if (!v || cancelled()) return false;
+
+    // 2) how strong is the wheel? Measured by a test step the first time, then remembered
+    let k = +localStorage.getItem(WHEEL_KEY);
+    if (!(k > 0 && k < 0.02)) {
+      const s0 = v.s;
+      before = viewSig();
+      wheelAt(el, ...mid(v), -100);
+      v = await settle(before);
+      if (!v) return false;
+      k = Math.log(v.s / s0) / 100; // ln(zoom) per wheel pixel
+      if (!(k > 0 && k < 0.02)) return false; // no reaction or fixed zoom steps
+      before = viewSig();
+      wheelAt(el, ...mid(v), 100);
+      v = await settle(before);
+      if (!v) return false;
+      localStorage.setItem(WHEEL_KEY, String(k));
+    }
+    await redrawn(); // or the old, shrunk picture is seen on top of the map
+    reveal();
+    await sleep(150);
+
+    // 3) fly in; a short second run covers what is left over
+    for (let run = 0; run < 3 && !cancelled(); run++) {
+      v = readView();
+      if (!v) return false;
+      const from = v.s;
+      if (Math.abs(Math.log(target.s / from)) < 0.01) break;
+      before = viewSig();
+      const sent = await zoomRun(el, v, target, k, run ? 300 : CAM_FLY_MS, cancelled);
+      v = await settle(before);
+      if (!v) return false;
+      const got = Math.log(v.s / from) / -sent;
+      if (got > 0 && got < 0.02 && Math.abs(sent) > 50) {
+        k = got;
+        localStorage.setItem(WHEEL_KEY, String(k));
+      }
+    }
+    return Math.abs(Math.log(target.s / v.s)) < 0.05;
+  }
+
+  async function arrive(target) {
+    const path = camPath;
+    const cancelled = () => camTouched || location.pathname !== path;
+    camRestoring = true;
+    snapSmooth();
+    let ok = false;
+    try {
+      // a saved floor is switched while the map is still hidden; otherwise do not wait for it
+      if (stored(FLOOR_KEY + path) || stored(INTERIOR_KEY + path)) await restoreFloor(path);
+      document.documentElement.classList.add(CAM_HOLD);
+      for (let attempt = 0; attempt < 2 && !cancelled(); attempt++) {
+        ok = await flyTo(target, cancelled);
+        reveal();
+        if (!ok || cancelled()) break;
+        await glide(target, cancelled);
+        await sleep(500);
+        const v = readView();
+        ok = !!v && Math.abs(Math.log(target.s / v.s)) <= 0.05;
+        if (ok) {
+          await glide(target, cancelled);
+          break;
+        }
+      }
+    } catch (err) {
+      console.warn(LOG, 'camera fly-in failed', err);
+    } finally {
+      reveal();
+      camRestoring = false;
+      for (const c of document.querySelectorAll(TILE_SEL)) hideShrunk(c);
+    }
+    if (!ok && !cancelled()) {
+      const end = readView();
+      console.warn(LOG, `camera: fly-in failed on ${path} (${end && end.rounded ? 'canvas' : 'svg'} map), saved zoom ${target.s}, got ${end && end.s}`);
+    }
+  }
+
   function cameraTick() {
     const path = location.pathname;
     if (!path.includes('/interactive-map/')) {
@@ -2188,38 +2564,57 @@
     }
     const now = performance.now();
     if (path !== camPath) {
+      if (camPath !== null) camFirstLoad = false; // switched maps inside the site
       camPath = path;
+      watchPins();
       camSaved = loadCamera(path);
       camTouched = false;
       camSince = camStableAt = now;
       camLast = '';
+      if (camSaved) document.documentElement.classList.add(CAM_HOLD);
+      else reveal();
     }
     if (camRestoring) return;
     if (camSaved && !camTouched) {
       const sig = viewSig();
+      // after an in-site switch the old map is still there for a moment: wait longer
+      const quiet = camFirstLoad ? 100 : 800;
       if (sig !== camLast) {
         camLast = sig;
         camStableAt = now;
-      } else if (sig && now - camStableAt > 900) {
+      } else if (sig && now - camStableAt >= quiet) {
         const target = camSaved;
         camSaved = null;
-        restoreCamera(target);
-      } else if (now - camSince > 20000) {
+        arrive(target);
+      }
+      if (camSaved && now - camSince > 30000) {
+        console.warn(LOG, 'camera: the map view was not found or never stood still', { path, view: sig });
         camSaved = null;
       }
+      if (camSaved && now - camSince > 6000) reveal(); // never leave the map hidden for long
       return;
     }
-    saveCamera();
+    reveal();
+    if (now - camSavedAt >= 300) {
+      camSavedAt = now;
+      saveCamera();
+    }
   }
 
   function noteCameraAction(e) {
-    if (e.isTrusted) camTouched = true;
+    // reload shortcuts and modifier keys are not a camera action
+    if (e.type === 'keydown' && ['F5', 'Control', 'Meta', 'Shift', 'Alt'].includes(e.key)) return;
+    if (e.isTrusted) {
+      camTouched = true;
+      reveal();
+    }
   }
   for (const type of ['pointerdown', 'wheel', 'keydown']) {
     window.addEventListener(type, noteCameraAction, { capture: true, passive: true });
   }
   window.addEventListener('pagehide', saveCamera);
-  setInterval(cameraTick, 300);
+  cameraTick();
+  setInterval(cameraTick, 100);
 
   /* ------------------------------------------------------------------ */
   /* Area selection: hold Ctrl and drag a rectangle over the map         */

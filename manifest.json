@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "EndfieldToolsPlus",
-  "version": "2.13.0",
+  "version": "2.19.0",
   "description": "Extra tools for endfieldtools.dev maps: multi-select, floor slider, camera memory.",
   "content_scripts": [
     {
