@@ -24,6 +24,9 @@ https://github.com/user-attachments/assets/c0ad896b-52e5-4ab7-8818-96019d9aca6d
 - Icons that are off-screen are handled automatically: the camera visits each one, marks it, then returns to where you were.
 - The selection survives layer changes, and merged groups of icons can be selected too.
 - **Camera memory**: after a site refresh, the camera returns to where you left it, separately for each map.
+
+https://github.com/user-attachments/assets/ed40eec6-9855-48eb-8c8e-d8f5d466446c
+
 - **Smooth zoom**.
   
 https://github.com/user-attachments/assets/fb09c9c2-bf7b-46f2-b574-d8ae2e74447f
